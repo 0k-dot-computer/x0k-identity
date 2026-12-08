@@ -1,0 +1,74 @@
+[package]
+name = "x0k-identity"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+description = "Standalone person/device identity, BIP39 key hierarchy, post-quantum crypto upgrades, device certificates, and CLI"
+repository = "https://github.com/0k-dot-computer/x0k-identity"
+readme = "../../README.md"
+keywords = ["identity", "did-key", "post-quantum", "fido2", "webauthn"]
+
+[lib]
+name = "x0k_identity"
+
+[[bin]]
+name = "x0k-identity"
+path = "src/bin/x0k-identity.rs"
+required-features = ["cli"]
+
+[dependencies]
+# Standalone identity, key-history, crypto-upgrade, and device-cert primitives.
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false, features = ["credentials", "tokio-fs"] , version = "0.1.0" }
+# Cryptographic primitives (DerivedKeys, SeedPhrase, PQ upgrade keys, hybrid KEM, secure storage).
+x0k-crypto = { path = "../x0k-crypto", default-features = false , version = "0.1.0" }
+# User credentials (WebAuthn/passkey/FIDO2/ML-DSA-65) and root-act verification.
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.1.0" }
+# Hardware FIDO2 security-key support (optional; desktop CTAP2 USB HID).
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.1.0" }
+
+# Standalone CLI parser (optional; enabled by the `cli` feature).
+clap = { workspace = true, optional = true }
+
+# The seed phrase and the seed are zeroized once the rotation root is derived.
+zeroize = "1.8"
+
+# The device's P2P secret key and endpoint id. iroh-base holds only the key
+# types; the transport stays with x0k-network.
+iroh-base = { version = "1.3", default-features = false, features = ["key"] }
+
+# Serialization & encoding
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = "0.4.3"
+base64 = "0.22"
+ed25519-dalek = "2"
+
+# Rand (rand 0.9 for iroh 1.0 compatibility)
+rand = "0.9"
+
+# Time (for trusted-device metadata)
+chrono = { workspace = true }
+
+# Async runtime + fs
+tokio = { workspace = true }
+
+# Error handling & logging
+anyhow = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+fido2 = ["dep:x0k-fido2", "x0k-crypto/fido2"]
+x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
+# Test builds only: `device_secret::install_test_store` stands an in-memory
+# store in for the platform's, so a device-secret join is testable off iOS.
+test-utils = []
+
+[dev-dependencies]
+tempfile = "3.0"
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

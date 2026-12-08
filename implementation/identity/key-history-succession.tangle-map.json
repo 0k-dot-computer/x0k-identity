@@ -1,0 +1,17 @@
+{
+  "source": "implementation/identity/key-history-succession.md",
+  "source_hash": "24879949ba1d848d",
+  "pipelines": [
+    {
+      "kind": "identity-tangle",
+      "input_hashes": {},
+      "config_hash": "3841d4b4eeaee176",
+      "outputs": [
+        {
+          "path": "crates/x0k-identity-types/src/succession.rs",
+          "hash": "0e2caeec0bb845bf"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+[package]
+name = "x0k-crypto"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+description = "BIP39 key hierarchy, post-quantum signature/KEM suites, and encrypted key storage for x0k"
+repository = "https://github.com/0k-dot-computer/x0k-identity"
+readme = "../../README.md"
+keywords = ["identity", "did-key", "post-quantum", "fido2", "webauthn"]
+
+[lib]
+name = "x0k_crypto"
+
+# Cryptographic primitives + x0k runtime constants — extracted from x0k-core
+# so consumers (identity, session, trust_mesh, daemon) can depend on these
+# neutral leaves directly and avoid cascading rebuilds when unrelated parts
+# of x0k-core change.
+[dependencies]
+# Canonical type definitions (NodeId, Did, CryptoSignature, SignatureAlgorithm)
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false , version = "0.1.0" }
+
+# Identity / signing
+bip39 = "2.0"
+ed25519-dalek = { version = "2.1", features = ["serde"] }
+# Post-quantum and interim stronger signature suites for in-protocol crypto upgrades (architecture:identity §7)
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768", "default-rng"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-128s", "default-rng"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
+# Use rand 0.9 for compatibility with iroh 1.0's CryptoRng (rand_core 0.9)
+rand = "0.9"
+hex = "0.4.3"
+base64 = "0.22"
+
+# Secure storage crypto
+aes-gcm = "0.10"
+argon2 = "0.5"
+password-hash = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
+# NFC for passwords a wrapped key is sealed under, so every device derives one key
+unicode-normalization = "0.1"
+
+# HKDF for secure key derivation
+hmac = "0.12"
+hkdf = "0.12"
+sha2 = "0.10"
+
+# FIDO2 hardware-key-derived secure storage (feature-gated)
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.1.0" }
+
+# Serialization / errors / async
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+default = []
+x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
+fido2 = ["dep:x0k-fido2"]
+
+[dev-dependencies]
+tempfile = "3.0"

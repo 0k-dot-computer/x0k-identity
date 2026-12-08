@@ -1,0 +1,101 @@
+{
+  "schema": "x0k.provenance/v1",
+  "publication_uri": "x0k:publication/x0k-identity",
+  "corpus_rev": "ysmkouvwozqsktukxrxwsmpvxqvoqkql",
+  "corpus_commit": "3a6b328dc0fed0c958bec311ae27fb3e697fda8f",
+  "path_map": {
+    "decisions/architecture/substrate/identity-public-surface.md": "corpora/x0k/decisions/architecture/substrate/identity-public-surface.md",
+    "implementation/identity/crypto-upgrade.md": "corpora/x0k/implementation/identity/crypto-upgrade.md",
+    "implementation/identity/device-acts-by-credential.md": "corpora/x0k/implementation/identity/device-acts-by-credential.md",
+    "implementation/identity/device-ceilings.md": "corpora/x0k/implementation/identity/device-ceilings.md",
+    "implementation/identity/device-certificates.md": "corpora/x0k/implementation/identity/device-certificates.md",
+    "implementation/identity/device-grants.md": "corpora/x0k/implementation/identity/device-grants.md",
+    "implementation/identity/identity-types.md": "corpora/x0k/implementation/identity/identity-types.md",
+    "implementation/identity/key-history-credentials.md": "corpora/x0k/implementation/identity/key-history-credentials.md",
+    "implementation/identity/key-history-succession.md": "corpora/x0k/implementation/identity/key-history-succession.md",
+    "implementation/identity/user-credential.md": "corpora/x0k/implementation/identity/user-credential.md"
+  },
+  "link_rewrites": [],
+  "crates": [
+    "x0k-user-credential",
+    "x0k-identity-types",
+    "x0k-crypto",
+    "x0k-fido2",
+    "x0k-identity"
+  ],
+  "excluded": [
+    "postcard-serializable",
+    "postcard-serializable-types",
+    "workspace-hack",
+    "x0k-entry-types",
+    "x0k-env",
+    "x0k-test-process",
+    "x0k-types"
+  ],
+  "excluded_docs": [
+    "x0k:implementation/computer/add-root-key",
+    "x0k:implementation/computer/own-certificate",
+    "x0k:implementation/trust-mesh/device-class-ceiling",
+    "x0k:implementation/trust-mesh/enrollment-delegation"
+  ],
+  "literate_docs": [
+    "implementation/identity/crypto-upgrade.md",
+    "implementation/identity/device-acts-by-credential.md",
+    "implementation/identity/device-ceilings.md",
+    "implementation/identity/device-certificates.md",
+    "implementation/identity/device-grants.md",
+    "implementation/identity/identity-types.md",
+    "implementation/identity/key-history-credentials.md",
+    "implementation/identity/key-history-succession.md",
+    "implementation/identity/user-credential.md"
+  ],
+  "overlay": [],
+  "dropped_generated": [
+    "crates/x0k-crypto/tests/broker_signature.rs",
+    "crates/x0k-identity/src/root_key_succession.rs"
+  ],
+  "severed": [
+    "x0k-identity-types#x0k-integration",
+    "x0k-identity-types#willow-timestamp",
+    "x0k-crypto#x0k-integration",
+    "x0k-fido2#x0k-integration",
+    "x0k-identity#x0k-integration"
+  ],
+  "documents": {
+    "x0k:architecture/identity-public-surface": "decisions/architecture/substrate/identity-public-surface.md"
+  },
+  "modules": [],
+  "modules_dir": null,
+  "module_version": null,
+  "module_version_source": null,
+  "proofs": {},
+  "proofs_run": true,
+  "prebuilt": {
+    "version": "0.1.0",
+    "tag": "v0.1.0",
+    "targets": [
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ],
+    "commands": {
+      "x0k-identity": "x0k-identity"
+    },
+    "npm_package": null,
+    "installer": "install.sh"
+  },
+  "license_applied": "MIT",
+  "license_source": "publication-doc",
+  "relicensed_from": {
+    "note": "What each crate's manifest declared in the private source tree this projection was taken from. Historical record of the relicense act, not this repository's terms: those are `license_applied` above and the LICENSE-* files beside this record.",
+    "declared": {
+      "x0k-crypto": "MIT",
+      "x0k-fido2": "MIT",
+      "x0k-identity": "MIT",
+      "x0k-identity-types": "MIT",
+      "x0k-user-credential": "MIT"
+    }
+  }
+}

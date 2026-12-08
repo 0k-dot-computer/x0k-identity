@@ -1,0 +1,17 @@
+{
+  "source": "implementation/identity/crypto-upgrade.md",
+  "source_hash": "603d26e105f3c0fd",
+  "pipelines": [
+    {
+      "kind": "identity-tangle",
+      "input_hashes": {},
+      "config_hash": "66c6c9bd5531b325",
+      "outputs": [
+        {
+          "path": "crates/x0k-identity-types/src/crypto_upgrade.rs",
+          "hash": "c8761ee9b94d886f"
+        }
+      ]
+    }
+  ]
+}

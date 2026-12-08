@@ -1,0 +1,41 @@
+{
+  "source": "implementation/identity/identity-types.md",
+  "source_hash": "ef493bfe2f5a3ed8",
+  "pipelines": [
+    {
+      "kind": "identity-tangle",
+      "input_hashes": {},
+      "config_hash": "2c30c91d1d2b4193",
+      "outputs": [
+        {
+          "path": "crates/x0k-identity-types/Cargo.toml",
+          "hash": "b9d621383ff32e4e"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/lib.rs",
+          "hash": "c5845a8a09a47748"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/did.rs",
+          "hash": "7e73b6c18b33f892"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/node_id.rs",
+          "hash": "df6814fe9baf6122"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/crypto.rs",
+          "hash": "51b0256babab28f9"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/profile.rs",
+          "hash": "b7317a7034485d53"
+        },
+        {
+          "path": "crates/x0k-identity-types/src/record_file.rs",
+          "hash": "9a69a759a56f6016"
+        }
+      ]
+    }
+  ]
+}

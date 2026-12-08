@@ -1,0 +1,438 @@
+//! Concrete post-quantum and interim signature suites for in-protocol
+//! cryptographic upgrades (`architecture:identity` §7).
+//!
+//! Derives per-generation cold upgrade keys deterministically from a BIP39
+//! 64-byte seed via [`crate::derive_upgrade_root_seed`], computes the default
+//! genesis pre-rotation commitment (`SLH-DSA-SHA2-128s`, SHA-256), and
+//! implements [`CompositeSuiteVerifier`] across classical, interim, NIST
+//! post-quantum, and hybrid signature suites.
+
+use ed25519_dalek::{Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as Fips204KeyGen, SerDes as Fips204SerDes, Signer as Fips204Signer, Verifier as Fips204Verifier};
+use fips205::slh_dsa_sha2_128s;
+use fips205::traits::{KeyGen as Fips205KeyGen, SerDes as Fips205SerDes, Signer as Fips205Signer, Verifier as Fips205Verifier};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use x0k_identity_types::crypto_upgrade::{
+    CommitmentHash, DefaultSuiteVerifier, RotationCommitment, SignatureSuite, SuiteVerifier,
+    TaggedPublicKey, TaggedSignature, UpgradeRefusal,
+};
+use zeroize::Zeroizing;
+
+/// Errors deriving or signing with an upgrade key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UpgradeKeyError {
+    #[error("signature suite {0:?} is not supported for deterministic cold key derivation")]
+    UnsupportedSuite(SignatureSuite),
+    #[error("signing failed under suite {suite:?}: {reason}")]
+    SigningFailed { suite: SignatureSuite, reason: &'static str },
+}
+
+/// A cold upgrade signing key derived for a specific [`SignatureSuite`].
+///
+/// Underlying secret material is zeroized on drop by each suite crate.
+pub enum UpgradeSigningKey {
+    Ed25519(Ed25519SigningKey),
+    Es384(p384::ecdsa::SigningKey),
+    MlDsa65 {
+        public: ml_dsa_65::PublicKey,
+        secret: ml_dsa_65::PrivateKey,
+    },
+    SlhDsaSha2_128s {
+        public: slh_dsa_sha2_128s::PublicKey,
+        secret: slh_dsa_sha2_128s::PrivateKey,
+    },
+    HybridEd25519MlDsa65 {
+        ed25519: Ed25519SigningKey,
+        ml_dsa_public: ml_dsa_65::PublicKey,
+        ml_dsa_secret: ml_dsa_65::PrivateKey,
+    },
+}
+
+impl std::fmt::Debug for UpgradeSigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradeSigningKey")
+            .field("suite", &self.suite())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpgradeSigningKey {
+    /// Which signature suite this signing key belongs to.
+    pub fn suite(&self) -> SignatureSuite {
+        match self {
+            Self::Ed25519(_) => SignatureSuite::Ed25519,
+            Self::Es384(_) => SignatureSuite::Es384,
+            Self::MlDsa65 { .. } => SignatureSuite::MlDsa65,
+            Self::SlhDsaSha2_128s { .. } => SignatureSuite::SlhDsaSha2_128s,
+            Self::HybridEd25519MlDsa65 { .. } => SignatureSuite::HybridEd25519MlDsa65,
+        }
+    }
+
+    /// The suite-tagged canonical public key.
+    pub fn public_key(&self) -> TaggedPublicKey {
+        match self {
+            Self::Ed25519(sk) => TaggedPublicKey::ed25519(sk.verifying_key().to_bytes()),
+            Self::Es384(sk) => TaggedPublicKey {
+                suite: SignatureSuite::Es384,
+                bytes: sk.verifying_key().to_encoded_point(false).as_bytes().to_vec(),
+            },
+            Self::MlDsa65 { public, .. } => TaggedPublicKey {
+                suite: SignatureSuite::MlDsa65,
+                bytes: public.clone().into_bytes().to_vec(),
+            },
+            Self::SlhDsaSha2_128s { public, .. } => TaggedPublicKey {
+                suite: SignatureSuite::SlhDsaSha2_128s,
+                bytes: public.clone().into_bytes().to_vec(),
+            },
+            Self::HybridEd25519MlDsa65 { ed25519, ml_dsa_public, .. } => {
+                let mut bytes = Vec::with_capacity(32 + ml_dsa_65::PK_LEN);
+                bytes.extend_from_slice(&ed25519.verifying_key().to_bytes());
+                bytes.extend_from_slice(&ml_dsa_public.clone().into_bytes());
+                TaggedPublicKey { suite: SignatureSuite::HybridEd25519MlDsa65, bytes }
+            }
+        }
+    }
+
+    /// Compute the pre-rotation hash commitment for this key under `hash`.
+    pub fn commitment(&self, hash: CommitmentHash) -> Result<RotationCommitment, UpgradeRefusal> {
+        RotationCommitment::of_key(&self.public_key(), hash)
+    }
+
+    /// Sign `message` under this key's declared suite.
+    pub fn sign(&self, message: &[u8]) -> Result<TaggedSignature, UpgradeKeyError> {
+        match self {
+            Self::Ed25519(sk) => Ok(TaggedSignature::ed25519(sk.sign(message).to_bytes())),
+            Self::Es384(sk) => {
+                use p384::ecdsa::signature::Signer as _;
+                let sig: p384::ecdsa::DerSignature = sk.sign(message);
+                Ok(TaggedSignature {
+                    suite: SignatureSuite::Es384,
+                    bytes: sig.as_bytes().to_vec(),
+                })
+            }
+            Self::MlDsa65 { secret, .. } => {
+                let sig = secret.try_sign(message, &[]).map_err(|reason| {
+                    UpgradeKeyError::SigningFailed { suite: SignatureSuite::MlDsa65, reason }
+                })?;
+                Ok(TaggedSignature {
+                    suite: SignatureSuite::MlDsa65,
+                    bytes: sig.to_vec(),
+                })
+            }
+            Self::SlhDsaSha2_128s { secret, .. } => {
+                let sig = secret.try_sign(message, &[], true).map_err(|reason| {
+                    UpgradeKeyError::SigningFailed { suite: SignatureSuite::SlhDsaSha2_128s, reason }
+                })?;
+                Ok(TaggedSignature {
+                    suite: SignatureSuite::SlhDsaSha2_128s,
+                    bytes: sig.to_vec(),
+                })
+            }
+            Self::HybridEd25519MlDsa65 { ed25519, ml_dsa_secret, .. } => {
+                let ed_sig = ed25519.sign(message).to_bytes();
+                let pq_sig = ml_dsa_secret.try_sign(message, &[]).map_err(|reason| {
+                    UpgradeKeyError::SigningFailed {
+                        suite: SignatureSuite::HybridEd25519MlDsa65,
+                        reason,
+                    }
+                })?;
+                let mut bytes = Vec::with_capacity(64 + ml_dsa_65::SIG_LEN);
+                bytes.extend_from_slice(&ed_sig);
+                bytes.extend_from_slice(&pq_sig);
+                Ok(TaggedSignature { suite: SignatureSuite::HybridEd25519MlDsa65, bytes })
+            }
+        }
+    }
+}
+
+/// Expand `ikm` via HKDF-SHA256 under `info` into a fixed-size zeroizing array.
+fn expand_fixed<const N: usize>(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; N]> {
+    let hk = Hkdf::<Sha256>::new(None, ikm);
+    let mut out = Zeroizing::new([0u8; N]);
+    hk.expand(info, &mut *out)
+        .expect("HKDF-SHA256 output length is within RFC 5869 bounds");
+    out
+}
+
+/// Derive a deterministic cold upgrade key for `generation` and `suite` from
+/// the 64-byte BIP39 `seed` (`architecture:identity` §7).
+pub fn derive_upgrade_key(
+    seed: &[u8; 64],
+    generation: u64,
+    suite: SignatureSuite,
+) -> Result<UpgradeSigningKey, UpgradeKeyError> {
+    let gen_seed = crate::derive_upgrade_root_seed(seed, generation);
+    match suite {
+        SignatureSuite::Ed25519 => {
+            let key_bytes = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:ed25519");
+            Ok(UpgradeSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&key_bytes)))
+        }
+        SignatureSuite::Es384 => {
+            for counter in 0u32..256 {
+                let info = format!("x0k-upgrade-key:v1:es384:{counter}");
+                let scalar = expand_fixed::<48>(&*gen_seed, info.as_bytes());
+                if let Ok(sk) = p384::ecdsa::SigningKey::from_slice(&*scalar) {
+                    return Ok(UpgradeSigningKey::Es384(sk));
+                }
+            }
+            Err(UpgradeKeyError::SigningFailed {
+                suite: SignatureSuite::Es384,
+                reason: "rejection sampling exceeded 256 attempts",
+            })
+        }
+        SignatureSuite::MlDsa65 => {
+            let xi = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:ml-dsa-65");
+            let (public, secret) = ml_dsa_65::KG::keygen_from_seed(&xi);
+            Ok(UpgradeSigningKey::MlDsa65 { public, secret })
+        }
+        SignatureSuite::SlhDsaSha2_128s => {
+            let raw = expand_fixed::<48>(&*gen_seed, b"x0k-upgrade-key:v1:slh-dsa-sha2-128s");
+            let sk_seed: [u8; 16] = raw[0..16].try_into().expect("16 bytes");
+            let sk_prf: [u8; 16] = raw[16..32].try_into().expect("16 bytes");
+            let pk_seed: [u8; 16] = raw[32..48].try_into().expect("16 bytes");
+            let (public, secret) =
+                slh_dsa_sha2_128s::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
+            Ok(UpgradeSigningKey::SlhDsaSha2_128s { public, secret })
+        }
+        SignatureSuite::HybridEd25519MlDsa65 => {
+            let ed_bytes = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:hybrid-ed25519");
+            let pq_xi = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:hybrid-ml-dsa-65");
+            let (ml_dsa_public, ml_dsa_secret) = ml_dsa_65::KG::keygen_from_seed(&pq_xi);
+            Ok(UpgradeSigningKey::HybridEd25519MlDsa65 {
+                ed25519: Ed25519SigningKey::from_bytes(&ed_bytes),
+                ml_dsa_public,
+                ml_dsa_secret,
+            })
+        }
+        other => Err(UpgradeKeyError::UnsupportedSuite(other)),
+    }
+}
+
+/// Compute the default genesis pre-rotation commitment for a 64-byte BIP39
+/// seed: generation 0 `SLH-DSA-SHA2-128s` (hash-only, 32-byte public key)
+/// hashed with SHA-256 (`architecture:identity` §7).
+pub fn default_genesis_commitment(seed: &[u8; 64]) -> RotationCommitment {
+    let key = derive_upgrade_key(seed, 0, SignatureSuite::SlhDsaSha2_128s)
+        .expect("SLH-DSA-SHA2-128s derivation is infallible");
+    key.commitment(CommitmentHash::Sha256)
+        .expect("SHA-256 commitment is infallible")
+}
+
+/// Composite signature verifier supporting all six standard suites
+/// (`Ed25519`, `Es256`, `Es384`, `MlDsa65`, `SlhDsaSha2_128s`,
+/// `HybridEd25519MlDsa65`) and failing closed on [`SignatureSuite::Unknown`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CompositeSuiteVerifier;
+
+impl SuiteVerifier for CompositeSuiteVerifier {
+    fn verify(
+        &self,
+        key: &TaggedPublicKey,
+        message: &[u8],
+        signature: &TaggedSignature,
+    ) -> Result<bool, UpgradeRefusal> {
+        if key.suite != signature.suite {
+            return Err(UpgradeRefusal::SuiteMismatch { key: key.suite, sig: signature.suite });
+        }
+        match key.suite {
+            SignatureSuite::Ed25519 => DefaultSuiteVerifier.verify(key, message, signature),
+            SignatureSuite::Es256 => {
+                use p256::ecdsa::signature::Verifier as _;
+                let Ok(vk) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key.bytes) else {
+                    return Ok(false);
+                };
+                let Ok(sig) = p256::ecdsa::DerSignature::from_bytes(&signature.bytes) else {
+                    return Ok(false);
+                };
+                Ok(vk.verify(message, &sig).is_ok())
+            }
+            SignatureSuite::Es384 => {
+                use p384::ecdsa::signature::Verifier as _;
+                let Ok(vk) = p384::ecdsa::VerifyingKey::from_sec1_bytes(&key.bytes) else {
+                    return Ok(false);
+                };
+                let Ok(sig) = p384::ecdsa::DerSignature::from_bytes(&signature.bytes) else {
+                    return Ok(false);
+                };
+                Ok(vk.verify(message, &sig).is_ok())
+            }
+            SignatureSuite::MlDsa65 => {
+                let Ok(pk_arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(key.bytes.as_slice()) else {
+                    return Ok(false);
+                };
+                let Ok(sig_arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(signature.bytes.as_slice()) else {
+                    return Ok(false);
+                };
+                let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+                    return Ok(false);
+                };
+                Ok(pk.verify(message, &sig_arr, &[]))
+            }
+            SignatureSuite::SlhDsaSha2_128s => {
+                let Ok(pk_arr) = <[u8; slh_dsa_sha2_128s::PK_LEN]>::try_from(key.bytes.as_slice()) else {
+                    return Ok(false);
+                };
+                let Ok(sig_arr) =
+                    <[u8; slh_dsa_sha2_128s::SIG_LEN]>::try_from(signature.bytes.as_slice())
+                else {
+                    return Ok(false);
+                };
+                let Ok(pk) = slh_dsa_sha2_128s::PublicKey::try_from_bytes(pk_arr) else {
+                    return Ok(false);
+                };
+                Ok(pk.verify(message, &sig_arr, &[]))
+            }
+            SignatureSuite::HybridEd25519MlDsa65 => {
+                if key.bytes.len() != 32 + ml_dsa_65::PK_LEN
+                    || signature.bytes.len() != 64 + ml_dsa_65::SIG_LEN
+                {
+                    return Ok(false);
+                }
+                let ed_pk: [u8; 32] = key.bytes[0..32].try_into().expect("32 bytes");
+                let ed_sig: [u8; 64] = signature.bytes[0..64].try_into().expect("64 bytes");
+                let Ok(ed_vk) = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk) else {
+                    return Ok(false);
+                };
+                if ed_vk.is_weak()
+                    || ed_vk
+                        .verify_strict(message, &Ed25519Signature::from_bytes(&ed_sig))
+                        .is_err()
+                {
+                    return Ok(false);
+                }
+                let pq_pk_arr: [u8; ml_dsa_65::PK_LEN] =
+                    key.bytes[32..].try_into().expect("ML-DSA-65 pk len");
+                let pq_sig_arr: [u8; ml_dsa_65::SIG_LEN] =
+                    signature.bytes[64..].try_into().expect("ML-DSA-65 sig len");
+                let Ok(pq_pk) = ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr) else {
+                    return Ok(false);
+                };
+                Ok(pq_pk.verify(message, &pq_sig_arr, &[]))
+            }
+            other => Err(UpgradeRefusal::UnsupportedSuite(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x0k_identity_types::crypto_upgrade::{CryptoUpgradeFact, UpgradeHistory};
+    use x0k_identity_types::Timestamp;
+
+    fn test_seed() -> [u8; 64] {
+        crate::SeedPhrase::from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap()
+        .to_seed("")
+    }
+
+    /// Claim (`architecture:identity` §7): Real NIST FIPS 205 (SLH-DSA-SHA2-128s),
+    /// FIPS 204 (ML-DSA-65), ES384 (P-384), and Hybrid Ed25519+ML-DSA-65 keys
+    /// execute a live multi-generation pre-rotation chain through
+    /// `UpgradeHistory::fold` with `CompositeSuiteVerifier`, monotonically
+    /// retiring earlier suites and rejecting tampered or retired-suite forgeries.
+    #[test]
+    fn real_nist_pq_multi_generation_upgrade_chain_verifies_and_retires_suites() {
+        let seed = test_seed();
+        let verifier = CompositeSuiteVerifier;
+
+        // Genesis commits generation 0 SLH-DSA-SHA2-128s (hash-only, 32-byte pubkey).
+        let gen0_slh = derive_upgrade_key(&seed, 0, SignatureSuite::SlhDsaSha2_128s).unwrap();
+        assert_eq!(gen0_slh.public_key().bytes.len(), 32);
+        let commit_0 = default_genesis_commitment(&seed);
+        assert!(commit_0.matches(&gen0_slh.public_key()).unwrap());
+
+        // Pre-derive generation 1 (ML-DSA-65), generation 2 (ES384), generation 3 (Hybrid).
+        let gen1_mldsa = derive_upgrade_key(&seed, 1, SignatureSuite::MlDsa65).unwrap();
+        assert_eq!(gen1_mldsa.public_key().bytes.len(), ml_dsa_65::PK_LEN);
+        let commit_1 = gen1_mldsa.commitment(CommitmentHash::Sha256).unwrap();
+
+        let gen2_es384 = derive_upgrade_key(&seed, 2, SignatureSuite::Es384).unwrap();
+        let commit_2 = gen2_es384.commitment(CommitmentHash::Blake3).unwrap();
+
+        let gen3_hybrid = derive_upgrade_key(&seed, 3, SignatureSuite::HybridEd25519MlDsa65).unwrap();
+        let commit_3 = gen3_hybrid.commitment(CommitmentHash::Sha256).unwrap();
+
+        // Upgrade 1: real SLH-DSA-SHA2-128s signs, retires Ed25519 & Es256, commits ML-DSA-65.
+        let up1 = CryptoUpgradeFact::sign_with(
+            1,
+            Timestamp::from(1_000_000u64),
+            gen0_slh.public_key(),
+            commit_1.clone(),
+            Some(gen1_mldsa.public_key()),
+            vec![SignatureSuite::Ed25519, SignatureSuite::Es256],
+            Some([0x11u8; 32]),
+            |msg| gen0_slh.sign(msg).map_err(|_| x0k_identity_types::crypto_upgrade::UpgradeEncodingError::BadSignatureLength),
+        )
+        .unwrap();
+
+        // Upgrade 2: real ML-DSA-65 signs, retires SLH-DSA-128s, commits ES384.
+        let up2 = CryptoUpgradeFact::sign_with(
+            2,
+            Timestamp::from(2_000_000u64),
+            gen1_mldsa.public_key(),
+            commit_2.clone(),
+            Some(gen2_es384.public_key()),
+            vec![SignatureSuite::SlhDsaSha2_128s],
+            Some([0x22u8; 32]),
+            |msg| gen1_mldsa.sign(msg).map_err(|_| x0k_identity_types::crypto_upgrade::UpgradeEncodingError::BadSignatureLength),
+        )
+        .unwrap();
+
+        // Upgrade 3: real ES384 signs, retires ML-DSA-65, commits Hybrid Ed25519+ML-DSA-65.
+        let up3 = CryptoUpgradeFact::sign_with(
+            3,
+            Timestamp::from(3_000_000u64),
+            gen2_es384.public_key(),
+            commit_3.clone(),
+            Some(gen3_hybrid.public_key()),
+            vec![SignatureSuite::MlDsa65],
+            Some([0x33u8; 32]),
+            |msg| gen2_es384.sign(msg).map_err(|_| x0k_identity_types::crypto_upgrade::UpgradeEncodingError::BadSignatureLength),
+        )
+        .unwrap();
+
+        // Wire round-trip every real NIST upgrade fact.
+        let decoded = [
+            CryptoUpgradeFact::decode(&up3.encode()).unwrap(),
+            CryptoUpgradeFact::decode(&up1.encode()).unwrap(),
+            CryptoUpgradeFact::decode(&up2.encode()).unwrap(),
+        ];
+
+        let history = UpgradeHistory::fold(commit_0.clone(), &decoded, &verifier);
+        assert_eq!(history.generation(), 3);
+        assert_eq!(history.pinned_commitment(), &commit_3);
+        assert!(history.is_suite_retired(SignatureSuite::Ed25519));
+        assert!(history.is_suite_retired(SignatureSuite::Es256));
+        assert!(history.is_suite_retired(SignatureSuite::SlhDsaSha2_128s));
+        assert!(history.is_suite_retired(SignatureSuite::MlDsa65));
+        assert!(!history.is_suite_retired(SignatureSuite::Es384));
+        assert!(!history.is_suite_retired(SignatureSuite::HybridEd25519MlDsa65));
+        assert!(history.refusals().is_empty());
+
+        // Hybrid signature verifies and refuses flipping either its Ed25519 half or its ML-DSA half.
+        let msg = b"hybrid integrity check";
+        let hybrid_sig = gen3_hybrid.sign(msg).unwrap();
+        assert!(verifier.verify(&gen3_hybrid.public_key(), msg, &hybrid_sig).unwrap());
+
+        let mut bad_ed = hybrid_sig.clone();
+        bad_ed.bytes[0] ^= 0x01;
+        assert!(!verifier.verify(&gen3_hybrid.public_key(), msg, &bad_ed).unwrap());
+
+        let mut bad_pq = hybrid_sig.clone();
+        bad_pq.bytes[64] ^= 0x01;
+        assert!(!verifier.verify(&gen3_hybrid.public_key(), msg, &bad_pq).unwrap());
+
+        // Unknown suite fails closed.
+        let unknown_key = TaggedPublicKey { suite: SignatureSuite::Unknown(999), bytes: vec![1; 32] };
+        let unknown_sig = TaggedSignature { suite: SignatureSuite::Unknown(999), bytes: vec![2; 64] };
+        assert_eq!(
+            verifier.verify(&unknown_key, msg, &unknown_sig),
+            Err(UpgradeRefusal::UnsupportedSuite(SignatureSuite::Unknown(999)))
+        );
+    }
+}

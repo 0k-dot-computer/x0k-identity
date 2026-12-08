@@ -1,0 +1,17 @@
+{
+  "source": "implementation/identity/device-grants.md",
+  "source_hash": "88b53792f89c5904",
+  "pipelines": [
+    {
+      "kind": "identity-tangle",
+      "input_hashes": {},
+      "config_hash": "31670af0c7573950",
+      "outputs": [
+        {
+          "path": "crates/x0k-identity-types/src/device_grant.rs",
+          "hash": "54a37aac039d7502"
+        }
+      ]
+    }
+  ]
+}

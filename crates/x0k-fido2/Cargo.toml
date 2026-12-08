@@ -1,0 +1,58 @@
+[package]
+name = "x0k-fido2"
+version = "0.1.0"
+edition = { workspace = true }
+description = "FIDO2 hardware security key integration for x0k-daemon identity unlock"
+license = "MIT"
+repository = "https://github.com/0k-dot-computer/x0k-identity"
+readme = "../../README.md"
+keywords = ["identity", "did-key", "post-quantum", "fido2", "webauthn"]
+
+[lib]
+name = "x0k_fido2"
+
+[dependencies]
+# Crypto
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+# Approval-credential signature verification (ES256 / EdDSA)
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+ed25519-dalek = "2"
+# The approval credential's assertion check, shared with root acts.
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.1.0" }
+zeroize = { version = "1.8", features = ["derive"] }
+rand = {workspace = true}
+base64 = "0.22"
+
+# Serialization
+serde = {workspace = true}
+serde_json = {workspace = true}
+
+# Async
+tokio = {workspace = true, features = ["fs", "macros", "rt", "sync", "time"]}
+
+# Error handling & logging
+anyhow = {workspace = true}
+thiserror = {workspace = true}
+tracing = {workspace = true}
+
+# Hex encoding for credential IDs
+hex = "0.4"
+
+# Timestamps
+chrono = {workspace = true}
+
+# CTAP2 over USB HID — desktop only (not available on iOS)
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+ctap-hid-fido2 = "3.5"
+
+[features]
+default = []
+x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
+# The software approval credential (`approval::soft`), for tests outside this crate.
+test-utils = []
+
+[dev-dependencies]
+tokio = {workspace = true}
+tempfile = "3.0"
