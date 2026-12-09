@@ -91,7 +91,7 @@ by this id.
 ```rust {#act}
 //! Device certificates and revocations a registered user credential signs,
 //! and the strata that decide which of them count
-//! (`corpora/x0k/implementation/identity/device-acts-by-credential.md`).
+//! (`implementation/identity/device-acts-by-credential.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -593,6 +593,14 @@ remover. What remains is recoverable: a thief's credential that revokes the
 credential which revoked a device voids that device revocation, until the
 owner revokes the thief's credential and the remover rule restores both.
 
+The credential's answer is judged by the tier the key history holds now
+(`user_verified_for`, `implementation:identity/key-history-credentials`).
+A raw platform key answers everyday acts only, so a certificate it signed
+admits no device, whenever it was made, while a revocation it signed, once
+the owner registered it, keeps taking its device out: a revocation only
+narrows. No production device act was signed by a platform key before this
+rule.
+
 <a name="chunk-stands"></a><sub>[`src/device_cert_credential.rs`](../../crates/x0k-identity-types/src/device_cert_credential.rs) · `#stands`</sub>
 
 ```rust {#stands}
@@ -810,7 +818,7 @@ impl CredentialActs {
                         .filter(|revocation| revocation.body.change.device_key() == countersigner)
                         .all(|revocation| revocation.keeps(&certificate.act_id())))
         };
-        let certified = grounded(&ground, &standing, &kept);
+        let certified = grounded(&ground, &standing, kept);
         let mut acts = Self::default();
         for &certificate in &standing {
             if !certified.contains(&certificate.body.acting_node) || !kept(certificate) {
@@ -908,7 +916,9 @@ a certificate that names no role reads as a device, as does one that names a
 node or a device; a reader that predates roles drops one that names a role; the operating root's form keeps working beside the
 credential form; a reader of that form drops the credential form at any
 length; the encoding round-trips and refuses junk; a tampered body is no
-longer what the credential answered; a credential's revocation takes a
+longer what the credential answered; a registered platform key's
+certificate admits nothing while its revocation takes a device out, and an
+unregistered platform key's revocation takes out nothing; a credential's revocation takes a
 device out from its valid time, stays applied while a revocation of its
 credential waits, and applies to nothing once that revocation voids it; a
 waiting fact does not take away a
@@ -972,11 +982,18 @@ mod tests {
         key(4)
     }
 
+    /// A credential the tests answer with: its record and its assertion
+    /// over a challenge.
+    trait Answers {
+        fn credential(&self) -> UserCredential;
+        fn answer(&self, challenge: &RootActChallenge) -> CredentialAssertion;
+    }
+
     /// A password-wrapped credential: it answers by knowledge, signing the
     /// challenge's encoding.
     struct Wrapped(SigningKey);
 
-    impl Wrapped {
+    impl Answers for Wrapped {
         fn credential(&self) -> UserCredential {
             UserCredential::new(CredentialKind::PasswordWrapped, CredentialAlgorithm::EdDsa, &pk(&self.0))
                 .expect("an Ed25519 key is a password-wrapped credential")
@@ -984,6 +1001,29 @@ mod tests {
 
         fn answer(&self, challenge: &RootActChallenge) -> CredentialAssertion {
             CredentialAssertion::Ed25519 { signature: self.0.sign(&challenge.encode()).to_bytes() }
+        }
+    }
+
+    /// A raw platform key of the MacBook: a P-256 key signing the challenge's
+    /// encoding raw.
+    struct Platform(p256::ecdsa::SigningKey);
+
+    impl Platform {
+        fn new(seed: u8) -> Self {
+            Self(p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("a P-256 key"))
+        }
+    }
+
+    impl Answers for Platform {
+        fn credential(&self) -> UserCredential {
+            let public = self.0.verifying_key().to_encoded_point(false);
+            UserCredential::new(CredentialKind::PlatformBound { device_key: pk(&macbook()) }, CredentialAlgorithm::Es256, public.as_bytes())
+                .expect("a P-256 key is a platform-bound credential")
+        }
+
+        fn answer(&self, challenge: &RootActChallenge) -> CredentialAssertion {
+            let signature: p256::ecdsa::Signature = p256::ecdsa::signature::Signer::sign(&self.0, &challenge.encode());
+            CredentialAssertion::P256 { signature: signature.to_der().as_bytes().to_vec() }
         }
     }
 
@@ -1024,7 +1064,7 @@ mod tests {
     }
 
     /// `approver`'s credential fact, filed by the MacBook.
-    fn by_credential(approver: &Wrapped, change: CredentialChange, request: u8, parents: &[CredentialFactId], acts: &[ActId]) -> CredentialFact {
+    fn by_credential(approver: &impl Answers, change: CredentialChange, request: u8, parents: &[CredentialFactId], acts: &[ActId]) -> CredentialFact {
         let fingerprint = approver.credential().key_fingerprint();
         let body = credential_body(change, Approver::Credential(fingerprint), request, parents, acts);
         let assertion = approver.answer(&body.challenge());
@@ -1043,7 +1083,7 @@ mod tests {
         by_root(CredentialChange::Register(backup().credential()), 1, &[], &[])
     }
 
-    fn revoke_credential(credential: &Wrapped) -> CredentialChange {
+    fn revoke_credential(credential: &impl Answers) -> CredentialChange {
         CredentialChange::Revoke(credential.credential().key_fingerprint())
     }
 
@@ -1090,7 +1130,7 @@ mod tests {
         DeviceChange::Revoke { device_key: pk(device), valid_time: ts(5), keeps: keeps.iter().copied().collect() }
     }
 
-    fn act_body(approver: &Wrapped, acting: &SigningKey, frontier: &[CredentialFactId], change: DeviceChange) -> DeviceActBody {
+    fn act_body(approver: &impl Answers, acting: &SigningKey, frontier: &[CredentialFactId], change: DeviceChange) -> DeviceActBody {
         DeviceActBody {
             genesis_did: genesis(),
             credential: approver.credential().credential_ref(),
@@ -1103,7 +1143,7 @@ mod tests {
 
     /// The act `approver` answers at `frontier`, filed and countersigned by
     /// `acting`.
-    fn act(approver: &Wrapped, acting: &SigningKey, frontier: &[CredentialFactId], change: DeviceChange) -> CredentialDeviceAct {
+    fn act(approver: &impl Answers, acting: &SigningKey, frontier: &[CredentialFactId], change: DeviceChange) -> CredentialDeviceAct {
         let body = act_body(approver, acting, frontier, change);
         let assertion = approver.answer(&body.challenge());
         CredentialDeviceAct::countersigned(body, assertion, acting)
@@ -1314,6 +1354,26 @@ mod tests {
             &[macbook_certificate(), DeviceFact::ByCredential(act(&backup(), &root(), &at, revoke(&macbook(), &[])))],
         );
         assert_eq!(macbook_revoked.status(&pk(&macbook()), ts(5)), DeviceStatus::Revoked, "a device the operating root certified");
+    }
+
+    /// A raw platform key the owner registered certifies no device, and its
+    /// revocation still takes one out: a revocation only narrows. One the
+    /// owner never registered takes out nothing.
+    #[test]
+    fn a_registered_platform_keys_revocation_applies_and_its_certificate_admits_nothing() {
+        let (device, stranger) = (Platform::new(31), Platform::new(32));
+        let registered = by_root(CredentialChange::Register(device.credential()), 1, &[], &[]);
+        let history = history().with_credentials(&[registered.clone()]);
+        let at = [registered.id()];
+        let certified = [macbook_certificate(), DeviceFact::ByCredential(act(&device, &macbook(), &at, certify(&phone())))];
+        assert_eq!(status(&history, &certified, &phone()), DeviceStatus::Unknown, "a platform key's certificate");
+        let phone_certificate = DeviceFact::Certified(DeviceCertificate::issue(&root(), pk(&phone()), device_id_of(&pk(&phone())), DeviceClassCode::Handheld, ts(1)));
+        let revoked = |by: &Platform| {
+            DeviceRegistry::fold(&history, &[macbook_certificate(), phone_certificate.clone(), DeviceFact::ByCredential(act(by, &macbook(), &at, revoke(&phone(), &[])))])
+                .status(&pk(&phone()), ts(5))
+        };
+        assert_eq!(revoked(&device), DeviceStatus::Revoked, "the registered platform key's revocation applies");
+        assert_eq!(revoked(&stranger), DeviceStatus::Certified, "a platform key the owner never registered revokes nothing");
     }
 
     /// A revocation stays applied while a revocation of its credential waits

@@ -16,7 +16,7 @@ pub struct CleartextIdentity {
     pub did: String,
     /// The node identifier of this enrolled device.
     pub device_id: String,
-    /// The operator signing public key, encoded as hex.
+    /// The identity's signing public key, encoded as hex.
     pub public_key: String,
     /// Enrollment time as Unix seconds.
     pub created_at: u64,
@@ -26,8 +26,8 @@ pub struct CleartextIdentity {
     /// `x0k_crypto::RootScheme`'s spelling (`"legacy"` / `"hkdf-v1"`).
     ///
     /// **Absent means legacy**, and that one line is the no-migration
-    /// guarantee of `x0k:architecture/identity`'s 2026-09-22 amendment:
-    /// every `identity.json` written before it has no such field, and every
+    /// guarantee of `x0k:architecture/identity`'s succession model:
+    /// every `identity.json` a legacy build wrote has no such field, and every
     /// one of those identities has its signing key as its operating root.
     /// Held as a string rather than the enum so this crate stays free of a
     /// dependency on the crypto floor.

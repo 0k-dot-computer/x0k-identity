@@ -82,6 +82,7 @@ pub mod timeouts {
 /// Buffer size and capacity constants
 /// These are tunable in development, compiled in release
 pub mod buffers {
+    #[cfg(feature = "x0k-integration")]
     use super::*;
 
     /// Default capacity for event broadcast channels
@@ -160,6 +161,7 @@ pub mod buffers {
 /// Memory usage thresholds
 /// These are tunable in development, compiled in release
 pub mod memory {
+    #[cfg(feature = "x0k-integration")]
     use super::*;
 
     /// High memory threshold (50MB)
@@ -201,6 +203,7 @@ pub mod resources {
 /// Display and UI constants
 /// These are tunable in development, compiled in release
 pub mod display {
+    #[cfg(feature = "x0k-integration")]
     use super::*;
 
     /// Maximum number of recent searches to keep
@@ -253,6 +256,7 @@ pub mod errors {
 /// Search scoring constants
 /// These are tunable in development for algorithm tuning
 pub mod search {
+    #[cfg(feature = "x0k-integration")]
     use super::*;
 
     /// Weight for title field matches
@@ -360,6 +364,7 @@ pub mod backpressure {
 
 /// Network and synchronization constants
 pub mod network {
+    #[cfg(feature = "x0k-integration")]
     use super::*;
 
     /// Default batch size for event journal sync operations

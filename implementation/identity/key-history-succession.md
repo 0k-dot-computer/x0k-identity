@@ -21,13 +21,13 @@ the rotation root (`KeyAnchor`) and announced to peers through
 ```rust {#succession file="src/succession.rs"}
 //! Successions — moving the key a person's DID names.
 //!
-//! `corpora/x0k/decisions/architecture/substrate/identity.md`
-//! § "Amendment — 2026-09-22: an identity is a succession of keys under a cold
-//! root" makes a person's DID a *current-key pointer* rather than a permanent
+//! x0k's identity design (`x0k:architecture/identity`) makes an identity a
+//! succession of keys under a cold root: a person's DID is a *current-key
+//! pointer* rather than a permanent
 //! name, and this module is the fact that moves it and the rule that reads it.
 //!
 //! A bare key has no answer to its own compromise: there is nothing above it
-//! to say "not that one any more." The amendment answers that with precedence.
+//! to say "not that one any more." The design answers that with precedence.
 //! The **rotation root** is the seed phrase, cold, signing successions and
 //! nothing else. The **operating root** is what devices hold and what the DID
 //! names. A succession signed by the rotation root outranks one signed by an
@@ -58,7 +58,7 @@ the rotation root (`KeyAnchor`) and announced to peers through
 //!
 //! ## Shaped after `revocation.rs`, for the same reason
 //!
-//! [`super::revocation`] computes authorization as a **derived predicate** over
+//! `revocation` computes authorization as a **derived predicate** over
 //! observed facts rather than as a substrate-enforced field, because deletion
 //! is not convergent over a grow-only log. Succession has the identical shape
 //! and inherits the identical argument: [`KeyHistory::fold`] is a pure
@@ -99,7 +99,7 @@ the rotation root (`KeyAnchor`) and announced to peers through
 //! [`KeyAnchor::from_statement`] takes the anchor from it only when it names
 //! the DID key as its operating root and the DID key signed it.
 //!
-//! It lives at [`anchor_path`], `identity/anchor/<DID key hex>`, in the
+//! It lives at `anchor_path`, `identity/anchor/<DID key hex>`, in the
 //! subspace of the node that wrote it, which a contact's standing identity
 //! scope reads. Ed25519 signs deterministically, so every device of the
 //! owner writes the same bytes. A legacy identity writes none: its DID key
@@ -142,21 +142,21 @@ pub const MAX_INSTALLS: usize = 16;
 /// The most root keys one v2 succession retires.
 pub const MAX_RETIRES: usize = 64;
 
-/// The recovery window the amendment proposes: 72 hours, in microseconds.
+/// The recovery window the design proposes: 72 hours, in microseconds.
 ///
-/// Policy data, not a constant of the design — the amendment is explicit that
+/// Policy data, not a constant of the design — the design is explicit that
 /// the number is "policy data, not a constant", so it travels as an argument
 /// to [`KeyHistory::fold`] and this is only the default an owner has not
 /// overridden. It bounds no succession: a rotation-root succession wins its
 /// epoch at any distance from the operating-root one it voids, and the
-/// window §4 sets runs from a first observation no fact carries yet.
+/// window the design sets runs from a first observation no fact carries yet.
 pub const DEFAULT_RECOVERY_WINDOW_MICROS: u64 = 72 * 60 * 60 * 1_000_000;
 
 /// Which key signed a succession, and therefore how much it outranks.
 ///
 /// Ordered: [`SuccessionSigner::RotationRoot`] is greater, and `derive(Ord)`
-/// over the declaration order is the precedence the amendment states. It is
-/// an ordering rather than a boolean because the amendment names later layers
+/// over the declaration order is the precedence the design states. It is
+/// an ordering rather than a boolean because the design names later layers
 /// — a threshold split of the root, a guardian quorum — that would sit above
 /// the rotation root, and they would be new arms here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -319,7 +319,7 @@ pub enum SuccessionError {
 /// The next `N` bytes of a v2 payload, moving `rest` past them; running out
 /// is [`SuccessionError::BadLength`].
 fn next<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], SuccessionError> {
-    let current: &[u8] = *rest;
+    let current: &[u8] = rest;
     let (head, tail) = current.split_first_chunk::<N>().ok_or(SuccessionError::BadLength)?;
     *rest = tail;
     Ok(*head)
@@ -612,10 +612,10 @@ pub struct KeyAnchor {
 }
 
 impl KeyAnchor {
-    /// The anchor of an identity created before the 2026-09-22 amendment.
+    /// The anchor of an identity minted under the original one-key scheme.
     ///
     /// Its signing key is both its rotation root and its operating root,
-    /// because that is what those identities were built as. The amendment is
+    /// because that is what those identities were built as. The design is
     /// explicit that this needs no migration and no fact: such a person is at
     /// epoch 0 until the day they rotate, and on that day their phrase —
     /// which *is* this key — signs the succession that moves them.
@@ -970,7 +970,7 @@ impl KeyHistory {
     }
 
     /// How many successions have been applied. 0 is an identity that has
-    /// never rotated, which is every identity at the time this landed.
+    /// never rotated.
     pub fn epoch(&self) -> u64 {
         self.accepted.len() as u64
     }
@@ -1301,7 +1301,7 @@ mod tests {
         orders
     }
 
-    /// The compromise story the amendment exists for. An attacker holding the
+    /// The compromise story the design exists for. An attacker holding the
     /// operating root rotates to a key of their own; the owner reaches their
     /// phrase and voids it.
     #[test]

@@ -60,12 +60,12 @@ pub struct DerivedKeys {
 impl DerivedKeys {
     /// Derive keys from a 64-byte seed — the **rotation root**.
     ///
-    /// Since the 2026-09-22 amendment to `x0k:architecture/identity` this is
+    /// Under x0k's succession model (`x0k:architecture/identity`) this is
     /// the cold key that signs successions, not the key a daemon operates
     /// with; [`Self::operating_root_from_seed`] is that one. The bytes are
     /// unchanged, and deliberately so: under [`RootScheme::Legacy`] the
     /// operating root still *is* this key, which is what lets every identity
-    /// created before the amendment keep its DID with no migration.
+    /// minted under the original one-key scheme keep its DID with no migration.
     pub fn from_seed(seed: &[u8; 64]) -> Result<Self, KeyDerivationError> {
         // Use the first 32 bytes for Ed25519 key generation
         let key_bytes: [u8; 32] = seed[0..32]
@@ -83,13 +83,13 @@ impl DerivedKeys {
 
     /// Derive the **operating root** from a 64-byte seed under `scheme`.
     ///
-    /// This is what an identity's keys are, after the 2026-09-22 amendment to
-    /// `x0k:architecture/identity`: the key the DID names, the parent of
+    /// This is what an identity's keys are under x0k's succession model
+    /// (`x0k:architecture/identity`): the key the DID names, the parent of
     /// device keys, class keys and corpus roots, and the key a daemon holds.
     /// [`Self::from_seed`] above it now means the *rotation root* — the cold
     /// key that signs successions — and under
     /// [`RootScheme::Legacy`] the two are still the same key, because that is
-    /// what identities created before the amendment were built as.
+    /// what identities minted under the original one-key scheme were built as.
     pub fn operating_root_from_seed(
         seed: &[u8; 64],
         scheme: RootScheme,
@@ -130,8 +130,8 @@ impl DerivedKeys {
     /// Whether the answer is right depends entirely on *which* keys these
     /// are, so the rule is stated where the derivation happens rather than
     /// left to call sites: the parent must be the **operating root**
-    /// (`x0k:architecture/identity`, 2026-09-22 — "it is the parent of every
-    /// other derivation this corpus already specifies … corpus roots"). A
+    /// (`x0k:architecture/identity`: it is the parent of every other
+    /// derivation, corpus roots included). A
     /// corpus root derived from a *device* key would name a different
     /// namespace on every device the owner holds, which is precisely the
     /// thing per-corpus namespaces exist to prevent: two devices of one owner

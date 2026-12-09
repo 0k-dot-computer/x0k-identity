@@ -15,6 +15,12 @@ use tracing::debug;
 
 use crate::enrollment::RPID;
 
+// Each is an `@_cdecl` function in Fido2Bridge.swift taking
+// `UnsafePointer<UInt8>` / `Int` pairs, which `*const u8` / `usize` match in
+// size and ABI. Each copies its inputs into Swift `String` / `Data` values
+// before presenting any UI, blocks until the authorization finishes, writes
+// output only through its `out_*` pointers and within their lengths, and keeps
+// no pointer after it returns.
 unsafe extern "C" {
     /// Create a FIDO2 credential via ASAuthorization (NFC/USB-C).
     /// Returns credential_id length on success, negative on error.
@@ -57,6 +63,7 @@ impl IosSecurityKeyBackend {
     /// Always succeeds — actual device interaction happens at operation time
     /// when the system presents the NFC/USB-C dialog.
     pub fn discover() -> Result<Box<dyn SecurityKeyBackend>, Fido2Error> {
+        // SAFETY: no arguments and no pointers; the bridge only checks the OS version.
         let available = unsafe { ios_fido2_is_available() };
         if available != 1 {
             return Err(Fido2Error::NoDeviceFound);
@@ -93,6 +100,9 @@ impl SecurityKeyBackend for IosSecurityKeyBackend {
         let mut aaguid_buf = [0u8; 16];
 
         debug!("Creating FIDO2 credential via iOS ASAuthorization");
+        // SAFETY: the inputs are borrowed and both buffers owned for the call. The bridge writes at
+        // most each buffer's length into it and returns -1 rather than overrun, so a non-negative
+        // result is at most `credential_id_buf.len()` and the slice below stays in bounds.
         let result = unsafe {
             ios_fido2_create_credential(
                 rpid_bytes.as_ptr(),
@@ -135,6 +145,8 @@ impl SecurityKeyBackend for IosSecurityKeyBackend {
         let mut secret_buf = [0u8; 32];
 
         debug!("Performing iOS FIDO2 assertion with PRF extension");
+        // SAFETY: the four inputs are borrowed and `secret_buf` owned for the call. The bridge
+        // refuses an `out_secret_len` under 32 and writes exactly 32 bytes into `secret_buf`.
         let result = unsafe {
             ios_fido2_perform_assertion(
                 rpid_bytes.as_ptr(),

@@ -145,8 +145,7 @@ workstation at the top and ephemeral at the bottom.
 
 ```rust {#ceiling}
 //! A class ceiling: the owner's narrowing of one device certificate's class,
-//! and the fold every reader of a device's class takes
-//! (`corpora/x0k/implementation/trust-mesh/device-class-ceiling.md`).
+//! and the fold every reader of a device's class takes.
 
 use std::collections::BTreeMap;
 
@@ -357,7 +356,7 @@ pub struct DeviceCeiling {
     pub class: DeviceClassCode,
     /// When it was signed, in the owner's time scale.
     pub signed_at: Timestamp,
-    /// Ed25519 signature over [`ceiling_signing_bytes`].
+    /// Ed25519 signature over `ceiling_signing_bytes`.
     pub signature: [u8; 64],
 }
 

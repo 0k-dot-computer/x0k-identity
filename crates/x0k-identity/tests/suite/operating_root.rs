@@ -1,26 +1,25 @@
-//! Rung-1 oracle for the operating root at epoch 0
-//! (`x0k:architecture/identity`, amendment of 2026-09-22 — "an identity is a
-//! succession of keys under a cold root").
+//! In-process oracle for the operating root at epoch 0
+//! (`x0k:architecture/identity`: "an identity is a succession of keys under
+//! a cold root").
 //!
-//! The amendment puts a key between the seed phrase and everything a device
+//! The succession model puts a key between the seed phrase and everything a device
 //! does with it. The phrase becomes the *rotation root*, cold, signing
 //! successions and nothing else; the *operating root* is derived from it and
 //! is what the DID names. New identities are built that way.
 //!
 //! The half that has to be proved rather than asserted is the other one.
-//! Every identity that exists at this commit was created before the
-//! amendment, with the seed's own key as its signing key, and the amendment
-//! says those keys *are* the operating root at epoch 0 — no migration, no new
+//! A legacy identity was created under the original one-key scheme, with the
+//! seed's own key as its signing key, and the succession model says those
+//! keys *are* the operating root at epoch 0 — no migration, no new
 //! fact, nothing asked of the owner until they rotate. An identity is a thing
 //! people cannot re-create; "it still loads" is not a claim to take on faith.
 //!
 //! So the legacy fixture here is not a construction in memory. It is an
 //! `identity.json` with the lineage keys physically removed — the bytes a
-//! pre-amendment build wrote — loaded by the current one.
+//! legacy build wrote — loaded by the current one.
 //!
-//! One process, a temp dir per test, no daemon (`docs/agent/validation-rungs.md`
-//! rung 1). Nothing reads the operator's store: every path below is rooted in
-//! a `TempDir`.
+//! One process, a temp dir per test, no daemon. Nothing reads a real
+//! identity store: every path below is rooted in a `TempDir`.
 
 use std::path::Path;
 
@@ -55,7 +54,7 @@ async fn new_identity_operates_under_the_derived_root() -> anyhow::Result<()> {
     let (identity, phrase) = Identity::create_new(config.clone()).await?;
     let seed = phrase.to_seed("");
 
-    // The amendment's central separation: what the device holds is not what
+    // The succession model's central separation: what the device holds is not what
     // signs successions. If these two were ever equal again, a compromised
     // daemon would hold the rotation root and nothing could recover from it.
     assert_eq!(identity.root_scheme(), RootScheme::HkdfV1);
@@ -91,10 +90,10 @@ async fn new_identity_operates_under_the_derived_root() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The no-migration guarantee, over bytes a pre-amendment build would have
+/// The no-migration guarantee, over bytes a one-key build would have
 /// written: same DID, same public key, epoch 0, nothing asked of the owner.
 #[tokio::test]
-async fn a_pre_amendment_identity_loads_unchanged() -> anyhow::Result<()> {
+async fn a_one_key_identity_loads_unchanged() -> anyhow::Result<()> {
     let root = TempDir::new()?;
     let storage = IdentityStorage::new(root.path()).await?;
 
@@ -115,8 +114,8 @@ async fn a_pre_amendment_identity_loads_unchanged() -> anyhow::Result<()> {
     );
     storage.save_identity(&legacy, &phrase).await?;
 
-    // Now make the store literally pre-amendment: strip the fields no build
-    // before 2026-09-22 ever wrote. This is the fixture — absence, not
+    // Now make the store literally legacy: strip the fields no legacy build
+    // ever wrote. This is the fixture — absence, not
     // `"legacy"`.
     let mut json = read_identity_json(root.path());
     let object = json.as_object_mut().unwrap();
@@ -128,12 +127,12 @@ async fn a_pre_amendment_identity_loads_unchanged() -> anyhow::Result<()> {
     let loaded = storage
         .load_identity()
         .await?
-        .expect("a pre-amendment identity still loads");
+        .expect("a one-key identity still loads");
 
     assert_eq!(
         loaded.did(),
         &legacy_did,
-        "a pre-amendment identity changed DID — every signature it ever made \
+        "a one-key identity changed DID — every signature it ever made \
          stops verifying and its owner is not told"
     );
     assert_eq!(loaded.did_public_key_hex(), legacy_public_key);
@@ -142,7 +141,7 @@ async fn a_pre_amendment_identity_loads_unchanged() -> anyhow::Result<()> {
 
     // And it signs as it always did — the DID matching is necessary but the
     // key actually working is the claim an owner cares about.
-    let message = b"a message signed before and after the amendment";
+    let message = b"a message signed before and after the succession model";
     let signature = loaded.sign(message);
     assert!(legacy_did.verify_signature(message, &signature)?);
 
@@ -260,10 +259,10 @@ async fn the_phrase_alone_recovers_its_own_did() -> anyhow::Result<()> {
 
 /// A corpus root hangs off the operating root, and nothing else.
 ///
-/// `corpus-boundaries` (2026-09-21) makes a corpus namespace the public half
-/// of a key derived from the owner's key, and `identity` (2026-09-22) fixes
-/// *which* owner key: the operating root, which is "the parent of every other
-/// derivation this corpus already specifies … corpus roots". The daemon-facing
+/// `corpus-boundaries` makes a corpus namespace the public half of a key
+/// derived from the owner's key, and `identity` fixes *which* owner key: the
+/// operating root, the parent of every other derivation, corpus roots
+/// included. The daemon-facing
 /// consequence is the reason this is worth a test rather than a read: the
 /// wrong parent is silent. A corpus root derived from a DEVICE key names a
 /// different namespace on every device an owner holds, so two of their
@@ -271,7 +270,7 @@ async fn the_phrase_alone_recovers_its_own_did() -> anyhow::Result<()> {
 /// nothing to notice it — which is the exact failure per-corpus namespaces
 /// exist to prevent.
 ///
-/// Rung 1: one process, a temp dir, no daemon.
+/// One process, a temp dir, no daemon.
 #[tokio::test]
 async fn a_corpus_root_hangs_off_the_operating_root() -> anyhow::Result<()> {
     let root = TempDir::new()?;
@@ -282,7 +281,7 @@ async fn a_corpus_root_hangs_off_the_operating_root() -> anyhow::Result<()> {
     let seed = phrase.to_seed("");
 
     // The claim, said as an equality against the derivation run on the key
-    // the amendment names.
+    // the succession model names.
     let expected = x0k_crypto::derive_corpus_root(&derive_operating_root(&seed), "x0k")?;
     let actual = identity.corpus_root("x0k")?;
     assert_eq!(
@@ -304,7 +303,7 @@ async fn a_corpus_root_hangs_off_the_operating_root() -> anyhow::Result<()> {
 
     // Two corpora of one owner are two namespaces, both in willow's owned
     // form. Owned is the point: a communal id would mean nobody speaks for
-    // the corpus, which is the state the amendment exists to leave.
+    // the corpus, which is the state the succession model exists to leave.
     let x0k = identity.corpus_namespace_bytes("x0k")?;
     let sci = identity.corpus_namespace_bytes("sci")?;
     assert_ne!(x0k, sci, "two corpora of one owner collided on a namespace");
@@ -325,8 +324,8 @@ async fn a_corpus_root_hangs_off_the_operating_root() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The half that lets the operator's own daemon frame anything today: a
-/// LEGACY identity — every identity that exists — derives corpus roots from
+/// The half that lets a legacy identity's daemon frame anything: a
+/// LEGACY identity derives corpus roots from
 /// the key it has always had, because at epoch 0 that key *is* the operating
 /// root. No migration, nothing asked of the owner.
 #[tokio::test]

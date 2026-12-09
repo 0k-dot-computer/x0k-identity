@@ -1,6 +1,6 @@
 [package]
 name = "x0k-fido2"
-version = "0.1.0"
+version = "0.2.1"
 edition = { workspace = true }
 description = "FIDO2 hardware security key integration for x0k-daemon identity unlock"
 license = "MIT"
@@ -20,7 +20,7 @@ sha2 = "0.10"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = "2"
 # The approval credential's assertion check, shared with root acts.
-x0k-user-credential = { path = "../x0k-user-credential", version = "0.1.0" }
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.2.1" }
 zeroize = { version = "1.8", features = ["derive"] }
 rand = {workspace = true}
 base64 = "0.22"
@@ -51,6 +51,9 @@ ctap-hid-fido2 = "3.5"
 default = []
 x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
 # The software approval credential (`approval::soft`), for tests outside this crate.
+# A verifier must never treat a soft assertion as a hardware touch; the tier and
+# attestation rules decide that, not this crate. Only a dev-dependency may turn it
+# on.
 test-utils = []
 
 [dev-dependencies]

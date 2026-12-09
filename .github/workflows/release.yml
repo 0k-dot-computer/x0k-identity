@@ -98,13 +98,22 @@ jobs:
           fi
           cp install.sh dist/install.sh
       # SLSA build provenance for every asset: which workflow, which commit,
-      # which runner. Verified by a consumer with
-      # `gh attestation verify <file> --repo <owner>/<repo>`, against a public
-      # transparency log — no key for this project to hold or lose. The
-      # wrapper's postinstall runs the same command when `gh` is present.
-      - uses: actions/attest-build-provenance@v2
+      # which runner. The Sigstore bundle is also attached to the release as
+      # `x0k-identity-$TAG.sigstore.json` so consumers can verify with
+      # `gh attestation verify <file> --bundle x0k-identity-$TAG.sigstore.json --repo <owner>/<repo>`
+      # without cross-repo GitHub API auth (and offline with `--custom-trusted-root`).
+      - id: attest
+        uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*
+      - name: Stage the Sigstore attestation bundle
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          test -s "$BUNDLE"
+          cp "$BUNDLE" "dist/x0k-identity-$TAG.sigstore.json"
       - name: Attach the assets to the release
         shell: bash
         env:

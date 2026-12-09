@@ -41,7 +41,7 @@ verifiers x0k itself runs.
 ```toml {#manifest file="Cargo.toml"}
 [package]
 name = "x0k-identity-types"
-version = "0.1.0"
+version = "0.2.1"
 edition = { workspace = true }
 license = "MIT"
 description = "Pure-Rust identity, key-history, post-quantum crypto-upgrade, and device-certificate primitives for x0k"
@@ -66,7 +66,7 @@ thiserror = "1"
 tracing = "0.1"
 
 # User credentials as root keys (credential_fact, device_cert_credential).
-x0k-user-credential = { path = "../x0k-user-credential", optional = true , version = "0.1.0" }
+x0k-user-credential = { path = "../x0k-user-credential", optional = true , version = "0.2.1" }
 
 # Async durable file replacement (record_file::replace_durably_async).
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
@@ -83,6 +83,10 @@ willow-timestamp = [] # severed in this publication: not supported here; the cra
 x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
 
 [dev-dependencies]
+# The crate's own tests and doctests run with `credentials` on, so
+# `cargo test -p x0k-identity-types` runs the key history's credential fold
+# and its doctests, the refusal of a bare retirement set among them.
+x0k-identity-types = { path = "", features = ["credentials"] }
 base64ct = { version = "1.6", features = ["alloc"] }
 fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
@@ -104,6 +108,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync"] }
 //! By default this crate carries zero Willow, sync, daemon, or async runtime
 //! dependencies and compiles cleanly to `wasm32-unknown-unknown`.
 
+#![cfg_attr(test, allow(clippy::cloned_ref_to_slice_refs))]
 pub mod crypto;
 pub mod crypto_upgrade;
 #[cfg(feature = "credentials")]
@@ -892,7 +897,7 @@ pub struct CleartextIdentity {
     pub did: String,
     /// The node identifier of this enrolled device.
     pub device_id: String,
-    /// The operator signing public key, encoded as hex.
+    /// The identity's signing public key, encoded as hex.
     pub public_key: String,
     /// Enrollment time as Unix seconds.
     pub created_at: u64,
@@ -902,8 +907,8 @@ pub struct CleartextIdentity {
     /// `x0k_crypto::RootScheme`'s spelling (`"legacy"` / `"hkdf-v1"`).
     ///
     /// **Absent means legacy**, and that one line is the no-migration
-    /// guarantee of `x0k:architecture/identity`'s 2026-09-22 amendment:
-    /// every `identity.json` written before it has no such field, and every
+    /// guarantee of `x0k:architecture/identity`'s succession model:
+    /// every `identity.json` a legacy build wrote has no such field, and every
     /// one of those identities has its signing key as its operating root.
     /// Held as a string rather than the enum so this crate stays free of a
     /// dependency on the crypto floor.

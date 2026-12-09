@@ -39,6 +39,8 @@ pub mod backend;
 pub mod backend_ios;
 #[cfg(not(target_os = "ios"))]
 pub mod backend_usb;
+#[cfg(test)]
+mod debug_leaks;
 #[cfg(not(target_os = "ios"))]
 pub mod device;
 pub mod enrollment;

@@ -1,13 +1,13 @@
 //! Class keys — sealing bytes at rest under the owner's identity.
 //!
-//! `corpora/x0k/decisions/architecture/substrate/encrypt-at-rest.md` §3 places sealing beneath the
+//! x0k's encrypt-at-rest decision (§3 of that ADR) places sealing beneath the
 //! lowest edge: a data key is never a value an application, a guest program,
 //! or an agent can hold. This module is that floor. What leaves it is a
 //! [`ClassKey`]/[`ClassKeyring`] *handle* whose only observable operations are
 //! `seal` and `open`; the key bytes have no accessor and are zeroized on drop.
 //! The store above the floor holds the handle and moves ciphertext.
 //!
-//! §4 chains class keys to the operator identity: they are derived from the
+//! §4 chains class keys to the owner's identity: they are derived from the
 //! profile's BIP39 master seed, so readability follows the owner rather than
 //! the machine, and the seed phrase already written down is the whole recovery
 //! story. Derivation happens here, on a device that holds the seed, and the
@@ -31,6 +31,7 @@
 //! device that derives a class key can read that class forever, which the ADR
 //! states as a known consequence rather than an oversight.
 
+#![allow(deprecated)] // aes-gcm 0.10 pins generic-array 0.14
 use std::collections::BTreeMap;
 
 use aes_gcm::{
@@ -231,7 +232,7 @@ impl ClassKey {
         Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*self.key))
     }
 
-    /// Seal `plaintext` into a framed blob (see [`SealedHeader`]).
+    /// Seal `plaintext` into a framed blob (see `SealedHeader`).
     ///
     /// The nonce is fresh and random per call, which is why sealing the same
     /// bytes twice yields two different blobs with two different content

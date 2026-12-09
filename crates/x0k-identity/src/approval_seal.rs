@@ -1,5 +1,4 @@
-//! This device's approval key (`corpora/x0k/implementation/approver/approver.md`,
-//! "The approval key"): an ed25519 key x0kd makes on the device, kept at
+//! This device's approval key: an ed25519 key x0kd makes on the device, kept at
 //! `identity/approval-seal/key.json`, mode 0600, so `x0k-approver` can read it
 //! with no passphrase and with x0kd down.
 //!

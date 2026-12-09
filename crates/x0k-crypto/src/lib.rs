@@ -65,6 +65,7 @@
 pub mod class_key;
 pub mod constants;
 pub mod corpus_root;
+#[cfg(feature = "tokio-fs")]
 pub mod did_authentication;
 pub mod key_derivation;
 pub mod key_hierarchy;
@@ -84,6 +85,7 @@ pub use class_key::{
 pub use corpus_root::{
     corpus_namespace_bytes, derive_corpus_root, CorpusRootError, MAX_DERIVATION_ATTEMPTS, derive_node_local_root, node_local_namespace_bytes,
 };
+#[cfg(feature = "tokio-fs")]
 pub use did_authentication::{
     authenticate_peer_did, DidAuthenticator, DidOwnershipChallenge, DidOwnershipResponse,
     IdentityAttestation,
@@ -108,15 +110,18 @@ pub use key_hierarchy::{
 pub use keychain::KeychainSecureStorage;
 pub use seed_phrase::{SeedPhrase, SeedPhraseError};
 pub use storage::{
-    decrypt_with_password, EncryptedData, PlaintextSecureStorage, PlatformStorageConfig,
-    SecureStorage, SecureStorageConfig, SecureStorageFactory, SensitiveData, SoftwareSecureStorage,
-    StorageError, TrustBackend, TrustMetadata,
+    decrypt_with_password, EncryptedData, SensitiveData, StorageError, TrustBackend, TrustMetadata,
+};
+#[cfg(feature = "tokio-fs")]
+pub use storage::{
+    PlaintextSecureStorage, PlatformStorageConfig, SecureStorage, SecureStorageConfig,
+    SecureStorageFactory, SoftwareSecureStorage,
 };
 pub use hybrid_kem::{
     HybridKemError, HybridReceiveKeypair, MultiRecipientEnvelope, SealedKeyEnvelope,
 };
 pub use upgrade_keys::{
-    default_genesis_commitment, derive_upgrade_key, CompositeSuiteVerifier, UpgradeKeyError,
+    default_genesis_commitment, derive_operating_upgrade_key, derive_upgrade_key, CompositeSuiteVerifier, UpgradeKeyError,
     UpgradeSigningKey,
 };
 pub use wrapped_key::{

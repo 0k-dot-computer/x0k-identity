@@ -2,7 +2,7 @@
 //! Credential facts: a person's user credentials registered and revoked as
 //! root keys of their key history, and the fold that says which keys are
 //! root at a place in it
-//! (`corpora/x0k/implementation/identity/key-history-credentials.md`).
+//! (`implementation/identity/key-history-credentials.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -484,16 +484,20 @@ impl CredentialFact {
     }
 }
 
-/// Whether an assertion by `credential` whose flags were `flags` shows the
-/// user verification `kind` needs: none for a kind that needs none; by
-/// knowledge for a password-wrapped key; by the owner's vouching at its
-/// registration for a platform-bound key; and otherwise by the
-/// authenticator's user-verification flag.
+/// Whether an assertion by `credential` whose flags were `flags` answers
+/// `kind` with the user verification it needs, as the key history judges
+/// a fact it holds: a raw platform-bound key answers a revocation, which
+/// only narrows, and no widening; a password-wrapped key always shows
+/// verification, by knowledge; and a passkey or a security key shows it by
+/// the authenticator's user-verification flag where the kind needs it.
 pub fn user_verified_for(kind: RootActKind, credential: &UserCredential, flags: AssertionFlags) -> bool {
-    !kind.needs_user_verification()
-        || matches!(credential.kind(), CredentialKind::PasswordWrapped)
-        || matches!(credential.kind(), CredentialKind::PlatformBound { .. })
-        || flags.user_verified == Some(true)
+    match credential.kind() {
+        CredentialKind::PlatformBound { .. } => {
+            matches!(kind, RootActKind::CredentialRevocation | RootActKind::DeviceRevocation)
+        }
+        CredentialKind::PasswordWrapped => true,
+        CredentialKind::Webauthn { .. } => !kind.needs_user_verification() || flags.user_verified == Some(true),
+    }
 }
 
 /// The most distinct credential facts of one identity the fold places.
@@ -1177,16 +1181,53 @@ impl KeyHistory {
         self
     }
 
-    /// Record signature suites retired by the owner's upgrade history so live
-    /// root-key queries refuse credentials (and operating roots) whose suite
-    /// has been retired.
-    pub fn with_retired_suites(mut self, retired_suites: BTreeSet<SignatureSuite>) -> Self {
+    /// Record retired signature suites so live root-key queries refuse
+    /// credentials (and operating roots) whose suite has been retired. Private:
+    /// retirements come only from a folded chain
+    /// ([`Self::with_upgrade_history`]).
+    fn with_retired_suites(mut self, retired_suites: BTreeSet<SignatureSuite>) -> Self {
         self.credentials.retired_suites = retired_suites;
         self
     }
 
-    /// Apply suite retirements from a folded [`UpgradeHistory`].
+    /// Apply suite retirements from a folded [`UpgradeHistory`], which only
+    /// a [`crate::crypto_upgrade::ChainAnchor`] starts and only
+    /// [`crate::crypto_upgrade::upgrade_anchor`] constructs. A chain applies
+    /// only to the identity it was found for, under the kind of pin it was
+    /// found under: its anchor's DID key is this history's genesis operating
+    /// root, and a legacy anchor applies only to a legacy history (its
+    /// rotation root is its DID key), a pinned one only to a history pinned
+    /// to that root. Any other chain applies nothing, said at warn as
+    /// `identity.upgrade.chain_not_this_identity`. A bare set of suites
+    /// retires nothing:
+    ///
+    /// ```compile_fail,E0624
+    /// use std::collections::BTreeSet;
+    /// use x0k_identity_types::succession::KeyHistory;
+    /// fn retire(history: KeyHistory) -> KeyHistory {
+    ///     history.with_retired_suites(BTreeSet::new())
+    /// }
+    /// ```
     pub fn with_upgrade_history(self, upgrades: &UpgradeHistory) -> Self {
+        use crate::succession::RootPin;
+        let (chain, own) = (upgrades.anchor(), self.anchor());
+        let same_identity = chain.did_key() == own.genesis_operating_root;
+        let same_pin = match chain.pin() {
+            RootPin::Legacy => own.rotation_root == own.genesis_operating_root,
+            RootPin::Pinned(root) => own.rotation_root == root,
+            RootPin::Unpinned => false,
+        };
+        if !(same_identity && same_pin) {
+            tracing::warn!(
+                event_type = "identity.upgrade.chain_not_this_identity",
+                chain_did_key = %hex::encode(chain.did_key()),
+                chain_pin = ?chain.pin(),
+                history_did_key = %hex::encode(own.genesis_operating_root),
+                history_rotation_root = %hex::encode(own.rotation_root),
+                "an upgrade chain found for another identity or another kind of pin applies nothing to this key history"
+            );
+            return self;
+        }
         self.with_retired_suites(upgrades.retired_suites().clone())
     }
 
@@ -2037,7 +2078,40 @@ mod tests {
         let by_device = by(&device, register(&backup), 7, &[platform.id()]);
         let history = history().with_credentials(&[platform, by_device]);
         assert!(holds(&history, &device), "a platform-bound key is a root key");
-        assert!(holds(&history, &backup), "and the owner's vouching at its registration shows verification, so it registers");
+        assert!(!holds(&history, &backup), "but a raw platform key answers everyday acts only, so it registers nothing");
+    }
+
+    /// A raw platform key's assertion answers no widening, whatever its kind
+    /// needs, and a revocation as before; a passkey showing user
+    /// verification answers each kind and a password-wrapped key answers as
+    /// it always has.
+    #[test]
+    fn a_raw_platform_key_answers_no_widening_and_a_revocation_as_before() {
+        let (device, yubikey, password) = (Authenticator::platform(31), Authenticator::webauthn(11), Authenticator::password(21));
+        let verified = AssertionFlags { user_verified: Some(true), backup_eligible: Some(false) };
+        let raw = AssertionFlags::NOT_CARRIED;
+        for kind in RootActKind::ALL {
+            let revokes = matches!(kind, RootActKind::CredentialRevocation | RootActKind::DeviceRevocation);
+            assert_eq!(user_verified_for(kind, &device.credential, raw), revokes, "{}: a raw platform key", kind.name());
+            assert!(user_verified_for(kind, &yubikey.credential, verified), "{}: a passkey showing user verification", kind.name());
+            assert!(user_verified_for(kind, &password.credential, raw), "{}: a password-wrapped key, as before", kind.name());
+        }
+    }
+
+    /// A revocation a registered platform key approved keeps applying: it
+    /// only narrows. One by a platform key the owner never registered
+    /// applies nothing.
+    #[test]
+    fn a_registered_platform_keys_revocation_still_applies_and_a_strangers_does_not() {
+        let (yubikey, device, stranger) = (Authenticator::webauthn(11), Authenticator::platform(31), Authenticator::platform(32));
+        let one = by_root(register(&yubikey), 1, &[], &[]);
+        let two = by_root(register(&device), 2, &[], &[]);
+        let revoked = by(&device, revoke(&yubikey), 3, &[one.id(), two.id()]);
+        let applied = history().with_credentials(&[one.clone(), two.clone(), revoked]);
+        assert!(!holds(&applied, &yubikey), "the registered platform key's revocation applies");
+        assert!(holds(&applied, &device));
+        let by_stranger = by(&stranger, revoke(&yubikey), 3, &[one.id(), two.id()]);
+        assert!(holds(&history().with_credentials(&[one, two, by_stranger]), &yubikey), "a stranger's platform key revokes nothing");
     }
 
     #[test]
@@ -2536,6 +2610,38 @@ mod tests {
             RootKey::Credential(c) => c.algorithm() != CredentialAlgorithm::Es256,
             RootKey::OperatingRoot(_) => true,
         }));
+    }
+
+    /// A chain applies only to the identity and the kind of pin it was
+    /// found under: a legacy identity A's chain retiring Ed25519 retires it
+    /// in A's legacy history (control), and nothing in B's history, nor in a
+    /// history of A's DID key pinned to a separate rotation root.
+    #[test]
+    fn a_chain_retires_only_in_the_history_it_was_found_for() {
+        use crate::crypto_upgrade::{
+            upgrade_anchor, CommitmentHash, CryptoUpgradeFact, DefaultSuiteVerifier, RotationCommitment, TaggedPublicKey,
+            UpgradeAnchor, UpgradeHistory,
+        };
+        use crate::succession::{RootPin, RotationAnchorStatement};
+        let a = SigningKey::from_bytes(&[0x0A; 32]);
+        let a_key = a.verifying_key().to_bytes();
+        let b_key = SigningKey::from_bytes(&[0x0B; 32]).verifying_key().to_bytes();
+        let cold = SigningKey::from_bytes(&[0x0C; 32]);
+        let commitment = |key: [u8; 32]| RotationCommitment::of_key(&TaggedPublicKey::ed25519(key), CommitmentHash::Sha256).unwrap();
+        let statement = RotationAnchorStatement::sign_v2(&a, a_key, commitment(cold.verifying_key().to_bytes()));
+        let UpgradeAnchor::Anchored(anchor) = upgrade_anchor(a_key, RootPin::Legacy, &[statement], &[], &[]) else { panic!("A's statement anchors") };
+        let fact = CryptoUpgradeFact::sign_ed25519(&cold, 1, Timestamp::from(1_000u64), commitment([0x0D; 32]), None, vec![SignatureSuite::Ed25519], None)
+            .unwrap();
+        let chain = UpgradeHistory::fold(&anchor, &[fact], &DefaultSuiteVerifier);
+        assert!(chain.is_suite_retired(SignatureSuite::Ed25519));
+
+        let a_legacy = KeyHistory::genesis(KeyAnchor::legacy(a_key)).with_upgrade_history(&chain);
+        assert!(a_legacy.retired_suites().contains(&SignatureSuite::Ed25519), "control: A's chain retires in A's legacy history");
+        let b_legacy = KeyHistory::genesis(KeyAnchor::legacy(b_key)).with_upgrade_history(&chain);
+        assert!(b_legacy.retired_suites().is_empty(), "A's chain retired a suite in B's history");
+        let a_pinned = KeyHistory::genesis(KeyAnchor { rotation_root: cold.verifying_key().to_bytes(), genesis_operating_root: a_key })
+            .with_upgrade_history(&chain);
+        assert!(a_pinned.retired_suites().is_empty(), "a legacy chain retired a suite in a pinned history");
     }
 
     proptest! {

@@ -27,9 +27,9 @@
 //!   boot to type one.
 //! - **an x0kd beside 0K Computer**: the same credential, which the app
 //!   keeps in its own secret store and writes into a directory of its home
-//!   that the supervisor's job names in `$X0K_CREDENTIALS_DIRECTORY`
-//!   (`corpora/x0k/implementation/computer/own-certificate.md`). A launchd
-//!   job has no `$CREDENTIALS_DIRECTORY`; the supervisor forwards `X0K_*`.
+//!   that the supervisor's job names in `$X0K_CREDENTIALS_DIRECTORY`. A
+//!   launchd job has no `$CREDENTIALS_DIRECTORY`; the supervisor forwards
+//!   `X0K_*`.
 //! - **everywhere else**: none. A desktop has no store that is better than the
 //!   password it would otherwise be given, so a desktop joining without one is
 //!   refused by name ([`DeviceSecretError::NoPlatformStore`]) rather than

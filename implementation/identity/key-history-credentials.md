@@ -100,7 +100,7 @@ names.
 //! Credential facts: a person's user credentials registered and revoked as
 //! root keys of their key history, and the fold that says which keys are
 //! root at a place in it
-//! (`corpora/x0k/implementation/identity/key-history-credentials.md`).
+//! (`implementation/identity/key-history-credentials.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -591,17 +591,26 @@ so the check below reads it from the challenge it verifies. A FIDO2
 assertion shows verification by its flag. A password-wrapped key shows it
 by knowledge, because its signature exists only after the person typed the
 password to unwrap it. The operating root's Ed25519 signature counts as the
-interim root's, as `approver` §8 has it sign every root kind. A
-platform-bound credential, a key kept on one device, shows it by the
-owner's vouching: its registration claims its custody, a Secure Enclave or
-TPM key under per-use biometry or a PIN, or a plain software key
-(`architecture:service-authorization` §10), and that registration itself
-took verification on another credential. Nothing attests the hardware, and
-the signature carries no flag. Its answer is accepted only when its own
-device carries it, which the acting node checks as it accepts the answer
-(`implementation:approver/credential-answer`); a fact here records an act
-the acting node already accepted and countersigns. A FIDO2 assertion without its flag,
-a touch alone, counts for neither act.
+interim root's, as `approver` §8 has it sign every root kind. A raw
+platform-bound credential, a key kept on one device, answers no act that
+widens what the owner trusts: nothing attests its hardware, which may be a
+plain software key (`architecture:service-authorization` §10), and its
+signature carries no flag a verifier reads, so it answers everyday acts
+only, and the acting node refuses its answer to any act asked now
+(`implementation:approver/credential-answer`). A FIDO2 assertion without
+its flag, a touch alone, counts for neither act.
+
+The fold judges every fact it holds by today's tier, so the rule reaches
+facts made before it, in two directions. A widening a platform key
+approved (a credential's registration here, a device's certification in
+`implementation:identity/device-acts-by-credential`) does not stand: it is
+refused, whenever it was made. A revocation (a credential's here, a
+device's there) approved by any credential the owner registered keeps
+applying, a platform key's included: a revocation only narrows, and
+refusing one would reopen what the owner closed. A platform key the owner
+never registered approves nothing, a revocation included. No production
+fact was approved by a platform key before this rule: no shipped signer
+made a platform key's answer to a root act.
 
 <a name="chunk-approval"></a><sub>[`src/credential_fact.rs`](../../crates/x0k-identity-types/src/credential_fact.rs) · `#approval`</sub>
 
@@ -628,16 +637,20 @@ impl CredentialFact {
     }
 }
 
-/// Whether an assertion by `credential` whose flags were `flags` shows the
-/// user verification `kind` needs: none for a kind that needs none; by
-/// knowledge for a password-wrapped key; by the owner's vouching at its
-/// registration for a platform-bound key; and otherwise by the
-/// authenticator's user-verification flag.
+/// Whether an assertion by `credential` whose flags were `flags` answers
+/// `kind` with the user verification it needs, as the key history judges
+/// a fact it holds: a raw platform-bound key answers a revocation, which
+/// only narrows, and no widening; a password-wrapped key always shows
+/// verification, by knowledge; and a passkey or a security key shows it by
+/// the authenticator's user-verification flag where the kind needs it.
 pub fn user_verified_for(kind: RootActKind, credential: &UserCredential, flags: AssertionFlags) -> bool {
-    !kind.needs_user_verification()
-        || matches!(credential.kind(), CredentialKind::PasswordWrapped)
-        || matches!(credential.kind(), CredentialKind::PlatformBound { .. })
-        || flags.user_verified == Some(true)
+    match credential.kind() {
+        CredentialKind::PlatformBound { .. } => {
+            matches!(kind, RootActKind::CredentialRevocation | RootActKind::DeviceRevocation)
+        }
+        CredentialKind::PasswordWrapped => true,
+        CredentialKind::Webauthn { .. } => !kind.needs_user_verification() || flags.user_verified == Some(true),
+    }
 }
 ```
 
@@ -1580,16 +1593,53 @@ impl KeyHistory {
         self
     }
 
-    /// Record signature suites retired by the owner's upgrade history so live
-    /// root-key queries refuse credentials (and operating roots) whose suite
-    /// has been retired.
-    pub fn with_retired_suites(mut self, retired_suites: BTreeSet<SignatureSuite>) -> Self {
+    /// Record retired signature suites so live root-key queries refuse
+    /// credentials (and operating roots) whose suite has been retired. Private:
+    /// retirements come only from a folded chain
+    /// ([`Self::with_upgrade_history`]).
+    fn with_retired_suites(mut self, retired_suites: BTreeSet<SignatureSuite>) -> Self {
         self.credentials.retired_suites = retired_suites;
         self
     }
 
-    /// Apply suite retirements from a folded [`UpgradeHistory`].
+    /// Apply suite retirements from a folded [`UpgradeHistory`], which only
+    /// a [`crate::crypto_upgrade::ChainAnchor`] starts and only
+    /// [`crate::crypto_upgrade::upgrade_anchor`] constructs. A chain applies
+    /// only to the identity it was found for, under the kind of pin it was
+    /// found under: its anchor's DID key is this history's genesis operating
+    /// root, and a legacy anchor applies only to a legacy history (its
+    /// rotation root is its DID key), a pinned one only to a history pinned
+    /// to that root. Any other chain applies nothing, said at warn as
+    /// `identity.upgrade.chain_not_this_identity`. A bare set of suites
+    /// retires nothing:
+    ///
+    /// ```compile_fail,E0624
+    /// use std::collections::BTreeSet;
+    /// use x0k_identity_types::succession::KeyHistory;
+    /// fn retire(history: KeyHistory) -> KeyHistory {
+    ///     history.with_retired_suites(BTreeSet::new())
+    /// }
+    /// ```
     pub fn with_upgrade_history(self, upgrades: &UpgradeHistory) -> Self {
+        use crate::succession::RootPin;
+        let (chain, own) = (upgrades.anchor(), self.anchor());
+        let same_identity = chain.did_key() == own.genesis_operating_root;
+        let same_pin = match chain.pin() {
+            RootPin::Legacy => own.rotation_root == own.genesis_operating_root,
+            RootPin::Pinned(root) => own.rotation_root == root,
+            RootPin::Unpinned => false,
+        };
+        if !(same_identity && same_pin) {
+            tracing::warn!(
+                event_type = "identity.upgrade.chain_not_this_identity",
+                chain_did_key = %hex::encode(chain.did_key()),
+                chain_pin = ?chain.pin(),
+                history_did_key = %hex::encode(own.genesis_operating_root),
+                history_rotation_root = %hex::encode(own.rotation_root),
+                "an upgrade chain found for another identity or another kind of pin applies nothing to this key history"
+            );
+            return self;
+        }
         self.with_retired_suites(upgrades.retired_suites().clone())
     }
 
@@ -1876,8 +1926,9 @@ authorized, so no new fact names it as a parent; what a retired
 root registered before the first notice stands, and what it signs after,
 citing an old frontier or not, is void, for credential facts and for other
 acts; registering and revoking need user verification, which a password
-shows by knowledge and a platform-bound key by its owner's vouching, and a
-touch does not; a revocation keeps the acts and facts its causal past names
+shows by knowledge and a touch does not, and a raw platform-bound key's
+approval holds for a revocation only, and only once the owner registered
+the key; a revocation keeps the acts and facts its causal past names
 and voids the concurrent ones; a revoked credential's later registration is
 void, and so is everything a voided registration's key signed; a revoked
 credential reaches only its remover, directly or through a helper key it
@@ -2550,7 +2601,40 @@ mod tests {
         let by_device = by(&device, register(&backup), 7, &[platform.id()]);
         let history = history().with_credentials(&[platform, by_device]);
         assert!(holds(&history, &device), "a platform-bound key is a root key");
-        assert!(holds(&history, &backup), "and the owner's vouching at its registration shows verification, so it registers");
+        assert!(!holds(&history, &backup), "but a raw platform key answers everyday acts only, so it registers nothing");
+    }
+
+    /// A raw platform key's assertion answers no widening, whatever its kind
+    /// needs, and a revocation as before; a passkey showing user
+    /// verification answers each kind and a password-wrapped key answers as
+    /// it always has.
+    #[test]
+    fn a_raw_platform_key_answers_no_widening_and_a_revocation_as_before() {
+        let (device, yubikey, password) = (Authenticator::platform(31), Authenticator::webauthn(11), Authenticator::password(21));
+        let verified = AssertionFlags { user_verified: Some(true), backup_eligible: Some(false) };
+        let raw = AssertionFlags::NOT_CARRIED;
+        for kind in RootActKind::ALL {
+            let revokes = matches!(kind, RootActKind::CredentialRevocation | RootActKind::DeviceRevocation);
+            assert_eq!(user_verified_for(kind, &device.credential, raw), revokes, "{}: a raw platform key", kind.name());
+            assert!(user_verified_for(kind, &yubikey.credential, verified), "{}: a passkey showing user verification", kind.name());
+            assert!(user_verified_for(kind, &password.credential, raw), "{}: a password-wrapped key, as before", kind.name());
+        }
+    }
+
+    /// A revocation a registered platform key approved keeps applying: it
+    /// only narrows. One by a platform key the owner never registered
+    /// applies nothing.
+    #[test]
+    fn a_registered_platform_keys_revocation_still_applies_and_a_strangers_does_not() {
+        let (yubikey, device, stranger) = (Authenticator::webauthn(11), Authenticator::platform(31), Authenticator::platform(32));
+        let one = by_root(register(&yubikey), 1, &[], &[]);
+        let two = by_root(register(&device), 2, &[], &[]);
+        let revoked = by(&device, revoke(&yubikey), 3, &[one.id(), two.id()]);
+        let applied = history().with_credentials(&[one.clone(), two.clone(), revoked]);
+        assert!(!holds(&applied, &yubikey), "the registered platform key's revocation applies");
+        assert!(holds(&applied, &device));
+        let by_stranger = by(&stranger, revoke(&yubikey), 3, &[one.id(), two.id()]);
+        assert!(holds(&history().with_credentials(&[one, two, by_stranger]), &yubikey), "a stranger's platform key revokes nothing");
     }
 
     #[test]
@@ -3051,6 +3135,38 @@ mod tests {
         }));
     }
 
+    /// A chain applies only to the identity and the kind of pin it was
+    /// found under: a legacy identity A's chain retiring Ed25519 retires it
+    /// in A's legacy history (control), and nothing in B's history, nor in a
+    /// history of A's DID key pinned to a separate rotation root.
+    #[test]
+    fn a_chain_retires_only_in_the_history_it_was_found_for() {
+        use crate::crypto_upgrade::{
+            upgrade_anchor, CommitmentHash, CryptoUpgradeFact, DefaultSuiteVerifier, RotationCommitment, TaggedPublicKey,
+            UpgradeAnchor, UpgradeHistory,
+        };
+        use crate::succession::{RootPin, RotationAnchorStatement};
+        let a = SigningKey::from_bytes(&[0x0A; 32]);
+        let a_key = a.verifying_key().to_bytes();
+        let b_key = SigningKey::from_bytes(&[0x0B; 32]).verifying_key().to_bytes();
+        let cold = SigningKey::from_bytes(&[0x0C; 32]);
+        let commitment = |key: [u8; 32]| RotationCommitment::of_key(&TaggedPublicKey::ed25519(key), CommitmentHash::Sha256).unwrap();
+        let statement = RotationAnchorStatement::sign_v2(&a, a_key, commitment(cold.verifying_key().to_bytes()));
+        let UpgradeAnchor::Anchored(anchor) = upgrade_anchor(a_key, RootPin::Legacy, &[statement], &[], &[]) else { panic!("A's statement anchors") };
+        let fact = CryptoUpgradeFact::sign_ed25519(&cold, 1, Timestamp::from(1_000u64), commitment([0x0D; 32]), None, vec![SignatureSuite::Ed25519], None)
+            .unwrap();
+        let chain = UpgradeHistory::fold(&anchor, &[fact], &DefaultSuiteVerifier);
+        assert!(chain.is_suite_retired(SignatureSuite::Ed25519));
+
+        let a_legacy = KeyHistory::genesis(KeyAnchor::legacy(a_key)).with_upgrade_history(&chain);
+        assert!(a_legacy.retired_suites().contains(&SignatureSuite::Ed25519), "control: A's chain retires in A's legacy history");
+        let b_legacy = KeyHistory::genesis(KeyAnchor::legacy(b_key)).with_upgrade_history(&chain);
+        assert!(b_legacy.retired_suites().is_empty(), "A's chain retired a suite in B's history");
+        let a_pinned = KeyHistory::genesis(KeyAnchor { rotation_root: cold.verifying_key().to_bytes(), genesis_operating_root: a_key })
+            .with_upgrade_history(&chain);
+        assert!(a_pinned.retired_suites().is_empty(), "a legacy chain retired a suite in a pinned history");
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -3139,10 +3255,6 @@ Each item below is an open obligation on a later slice.
 - **UV by knowledge is a claim.** A password-wrapped key counts as user
   verification because the person types the password to unwrap it, as its
   registrant claims; nothing the fold can check shows how it was kept.
-- **A device credential's custody is a claim.** A platform-bound key counts
-  as user verification because the owner vouched for its access control
-  when it was registered. It may be a plain software key, and an unlocked
-  device holding one can register or revoke credentials.
 - **Proof of possession.** A registration carries no assertion of the new
   credential, so a root key can register a key nobody holds, which signs
   nothing and which nothing refuses.

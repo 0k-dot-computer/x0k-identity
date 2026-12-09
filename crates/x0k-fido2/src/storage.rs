@@ -56,6 +56,7 @@ impl Fido2DerivedKey {
         hk.expand(HKDF_INFO, &mut okm)
             .map_err(|e| Fido2Error::KeyDerivation(e.to_string()))?;
 
+        #[allow(deprecated)]
         let key = *Key::<Aes256Gcm>::from_slice(&okm);
         okm.zeroize();
         Ok(key)
@@ -104,6 +105,7 @@ pub fn decrypt(
     let nonce_bytes = STANDARD
         .decode(&encrypted.nonce)
         .map_err(|e| Fido2Error::CryptoError(format!("Invalid nonce: {}", e)))?;
+    #[allow(deprecated)]
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = STANDARD

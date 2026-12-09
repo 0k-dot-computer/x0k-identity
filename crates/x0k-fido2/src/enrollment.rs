@@ -19,9 +19,8 @@ use tracing::{debug, info};
 ///
 /// **Post-ship, do not rename this.** RPIDs are cryptographic identifiers
 /// baked into hardware-key credentials; changing it makes every existing
-/// enrollment unusable (CTAP2_ERR_NO_CREDENTIALS). The l30→x0k rebrand
-/// caught this value pre-ship, when re-enrollment was cheap; after ship,
-/// any RPID change requires a per-user migration path.
+/// enrollment unusable (CTAP2_ERR_NO_CREDENTIALS), so any RPID change
+/// requires a per-user migration path.
 pub const RPID: &str = "x0k.local";
 
 /// On-disk enrollment metadata (non-secret)

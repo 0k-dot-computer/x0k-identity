@@ -1,6 +1,6 @@
 [package]
 name = "x0k-identity"
-version = "0.1.0"
+version = "0.2.1"
 edition = { workspace = true }
 license = "MIT"
 description = "Standalone person/device identity, BIP39 key hierarchy, post-quantum crypto upgrades, device certificates, and CLI"
@@ -18,23 +18,32 @@ required-features = ["cli"]
 
 [dependencies]
 # Standalone identity, key-history, crypto-upgrade, and device-cert primitives.
-x0k-identity-types = { path = "../x0k-identity-types", default-features = false, features = ["credentials", "tokio-fs"] , version = "0.1.0" }
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false, features = ["credentials"] , version = "0.2.1" }
 # Cryptographic primitives (DerivedKeys, SeedPhrase, PQ upgrade keys, hybrid KEM, secure storage).
-x0k-crypto = { path = "../x0k-crypto", default-features = false , version = "0.1.0" }
+x0k-crypto = { path = "../x0k-crypto", default-features = false , version = "0.2.1" }
 # User credentials (WebAuthn/passkey/FIDO2/ML-DSA-65) and root-act verification.
-x0k-user-credential = { path = "../x0k-user-credential", version = "0.1.0" }
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.2.1" }
 # Hardware FIDO2 security-key support (optional; desktop CTAP2 USB HID).
-x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.1.0" }
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.2.1" }
 
 # Standalone CLI parser (optional; enabled by the `cli` feature).
 clap = { workspace = true, optional = true }
+# The CLI reads a recovery phrase at the terminal without echo (`cli` feature).
+rpassword = { version = "7.0", optional = true }
+# The CLI refuses an argument that holds a phrase's wordlist words (`cli` feature).
+bip39 = { version = "2.0", optional = true }
+# The CLI's own signing seed, expanded from the phrase's under its own label (`cli` feature).
+hkdf = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+# The home directory behind the data roots a local x0kd may run under (`cli` feature).
+dirs = { workspace = true, optional = true }
 
 # The seed phrase and the seed are zeroized once the rotation root is derived.
 zeroize = "1.8"
 
 # The device's P2P secret key and endpoint id. iroh-base holds only the key
 # types; the transport stays with x0k-network.
-iroh-base = { version = "1.3", default-features = false, features = ["key"] }
+iroh-base = { version = "1.3", default-features = false, features = ["key"], optional = true }
 
 # Serialization & encoding
 serde = { workspace = true }
@@ -47,21 +56,35 @@ ed25519-dalek = "2"
 rand = "0.9"
 
 # Time (for trusted-device metadata)
-chrono = { workspace = true }
+chrono = { workspace = true, optional = true }
 
 # Async runtime + fs
-tokio = { workspace = true }
+tokio = { workspace = true, optional = true }
 
 # Error handling & logging
 anyhow = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+
+[target.'cfg(unix)'.dependencies]
+# The CLI's uid, against which a local x0kd's files are owned (`cli` feature).
+libc = { version = "0.2", optional = true }
 
 [features]
-default = ["cli"]
-cli = ["dep:clap"]
-fido2 = ["dep:x0k-fido2", "x0k-crypto/fido2"]
+default = ["cli", "tokio-fs"]
+tokio-fs = [
+    "dep:tokio",
+    "dep:async-trait",
+    "dep:chrono",
+    "dep:iroh-base",
+    "x0k-crypto/tokio-fs",
+    "x0k-identity-types/tokio-fs",
+]
+cli = ["tokio-fs", "dep:clap", "dep:rpassword", "dep:bip39", "dep:hkdf", "dep:sha2", "dep:dirs", "dep:libc"]
+fido2 = ["tokio-fs", "dep:x0k-fido2", "x0k-crypto/fido2"]
 x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
 # Test builds only: `device_secret::install_test_store` stands an in-memory
 # store in for the platform's, so a device-secret join is testable off iOS.
@@ -69,6 +92,8 @@ test-utils = []
 
 [dev-dependencies]
 tempfile = "3.0"
+# The CLI tests run the binary in its own session, with no controlling terminal.
+libc = "0.2"
 tokio = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

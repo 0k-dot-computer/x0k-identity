@@ -1,6 +1,6 @@
 {
   "source": "implementation/identity/identity-types.md",
-  "source_hash": "ef493bfe2f5a3ed8",
+  "source_hash": "fbf90bacb42adc70",
   "pipelines": [
     {
       "kind": "identity-tangle",
@@ -9,11 +9,11 @@
       "outputs": [
         {
           "path": "crates/x0k-identity-types/Cargo.toml",
-          "hash": "b9d621383ff32e4e"
+          "hash": "cb01b3eee964271f"
         },
         {
           "path": "crates/x0k-identity-types/src/lib.rs",
-          "hash": "c5845a8a09a47748"
+          "hash": "84fc2fcf8efaa78d"
         },
         {
           "path": "crates/x0k-identity-types/src/did.rs",
@@ -29,7 +29,7 @@
         },
         {
           "path": "crates/x0k-identity-types/src/profile.rs",
-          "hash": "b7317a7034485d53"
+          "hash": "e736f439dd203652"
         },
         {
           "path": "crates/x0k-identity-types/src/record_file.rs",

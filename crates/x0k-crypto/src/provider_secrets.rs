@@ -1,12 +1,13 @@
 //! Node-local encrypted secret store for pasted provider API keys.
 //!
-//! API keys pasted by the operator in native UI leaves (`secret-input`) are
+//! API keys a person pastes into a native UI leaf (`secret-input`) are
 //! sealed directly here with AES-256-GCM under a `0600` node-local wrapping
 //! key inside `<active_profile_dir>/secrets/providers/` (never synced, never
-//! written into `servitor-accounts.toml`, never exposed to WASM/PLAN guests or
-//! Haliwell journals). Callers outside native credential-injecting edges pass
+//! written into an account config file, never exposed to WASM/PLAN guests or
+//! cell journals). Callers outside native credential-injecting edges pass
 //! only the opaque `secret:<slug>` locator.
 
+#![allow(deprecated)] // aes-gcm 0.10 pins generic-array 0.14
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit};

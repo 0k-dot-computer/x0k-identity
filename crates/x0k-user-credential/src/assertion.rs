@@ -200,6 +200,13 @@ pub enum Refusal {
     NotPresence { kind: &'static str },
 }
 
+/// Checks the assertion only; it does not judge the credential's tier: use
+/// [`verify_approval`](crate::verify_approval) on an
+/// [`Approve::approve`](crate::Approve::approve) answer for an act's tier,
+/// and `x0k_identity_types::credential_fact::user_verified_for` for the key
+/// history's. A platform-bound credential's valid answer is `Ok` here, and
+/// `verify_approval` refuses it.
+///
 /// Whether `assertion` is `credential`'s answer to `challenge`, and what its
 /// flags said.
 pub fn verify_root_act(

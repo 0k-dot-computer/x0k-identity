@@ -32,6 +32,7 @@ pub enum UpgradeKeyError {
 /// A cold upgrade signing key derived for a specific [`SignatureSuite`].
 ///
 /// Underlying secret material is zeroized on drop by each suite crate.
+#[allow(clippy::large_enum_variant)]
 pub enum UpgradeSigningKey {
     Ed25519(Ed25519SigningKey),
     Es384(p384::ecdsa::SigningKey),
@@ -156,23 +157,69 @@ fn expand_fixed<const N: usize>(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; N]> {
     out
 }
 
-/// Derive a deterministic cold upgrade key for `generation` and `suite` from
-/// the 64-byte BIP39 `seed` (`architecture:identity` §7).
+/// Which key an upgrade key is: the cold rotation key a commitment names and
+/// an upgrade reveals, or the operating root an upgrade installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeKeyRole {
+    /// The cold rotation key. Its HKDF info is `x0k-upgrade-key:v1:<suite>`,
+    /// the label every genesis commitment was derived under.
+    Rotation,
+    /// The operating root an upgrade installs, under
+    /// `x0k-upgrade-key:v1:operating:<suite>`, so at one generation and suite
+    /// it is never the cold key.
+    Operating,
+}
+
+impl UpgradeKeyRole {
+    /// The HKDF info for `label`, a suite's derivation label, in this role.
+    fn info(self, label: &str) -> Vec<u8> {
+        match self {
+            Self::Rotation => format!("x0k-upgrade-key:v1:{label}"),
+            Self::Operating => format!("x0k-upgrade-key:v1:operating:{label}"),
+        }
+        .into_bytes()
+    }
+}
+
+/// Derive the deterministic cold rotation key for `generation` and `suite`
+/// from the 64-byte BIP39 `seed` (`architecture:identity` §7): the key a
+/// commitment names and an upgrade reveals, under the HKDF info every
+/// genesis commitment was derived under.
 pub fn derive_upgrade_key(
     seed: &[u8; 64],
     generation: u64,
     suite: SignatureSuite,
 ) -> Result<UpgradeSigningKey, UpgradeKeyError> {
+    derive_in_role(seed, generation, suite, UpgradeKeyRole::Rotation)
+}
+
+/// Derive the operating root an upgrade at `generation` installs under
+/// `suite`, from the 64-byte BIP39 `seed`: under its own HKDF info, so at
+/// one generation and suite it is never the cold key
+/// [`derive_upgrade_key`] derives.
+pub fn derive_operating_upgrade_key(
+    seed: &[u8; 64],
+    generation: u64,
+    suite: SignatureSuite,
+) -> Result<UpgradeSigningKey, UpgradeKeyError> {
+    derive_in_role(seed, generation, suite, UpgradeKeyRole::Operating)
+}
+
+fn derive_in_role(
+    seed: &[u8; 64],
+    generation: u64,
+    suite: SignatureSuite,
+    role: UpgradeKeyRole,
+) -> Result<UpgradeSigningKey, UpgradeKeyError> {
     let gen_seed = crate::derive_upgrade_root_seed(seed, generation);
     match suite {
         SignatureSuite::Ed25519 => {
-            let key_bytes = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:ed25519");
+            let key_bytes = expand_fixed::<32>(&*gen_seed, &role.info("ed25519"));
             Ok(UpgradeSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&key_bytes)))
         }
         SignatureSuite::Es384 => {
             for counter in 0u32..256 {
-                let info = format!("x0k-upgrade-key:v1:es384:{counter}");
-                let scalar = expand_fixed::<48>(&*gen_seed, info.as_bytes());
+                let scalar = expand_fixed::<48>(&*gen_seed, &role.info(&format!("es384:{counter}")));
                 if let Ok(sk) = p384::ecdsa::SigningKey::from_slice(&*scalar) {
                     return Ok(UpgradeSigningKey::Es384(sk));
                 }
@@ -183,12 +230,12 @@ pub fn derive_upgrade_key(
             })
         }
         SignatureSuite::MlDsa65 => {
-            let xi = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:ml-dsa-65");
+            let xi = expand_fixed::<32>(&*gen_seed, &role.info("ml-dsa-65"));
             let (public, secret) = ml_dsa_65::KG::keygen_from_seed(&xi);
             Ok(UpgradeSigningKey::MlDsa65 { public, secret })
         }
         SignatureSuite::SlhDsaSha2_128s => {
-            let raw = expand_fixed::<48>(&*gen_seed, b"x0k-upgrade-key:v1:slh-dsa-sha2-128s");
+            let raw = expand_fixed::<48>(&*gen_seed, &role.info("slh-dsa-sha2-128s"));
             let sk_seed: [u8; 16] = raw[0..16].try_into().expect("16 bytes");
             let sk_prf: [u8; 16] = raw[16..32].try_into().expect("16 bytes");
             let pk_seed: [u8; 16] = raw[32..48].try_into().expect("16 bytes");
@@ -197,8 +244,8 @@ pub fn derive_upgrade_key(
             Ok(UpgradeSigningKey::SlhDsaSha2_128s { public, secret })
         }
         SignatureSuite::HybridEd25519MlDsa65 => {
-            let ed_bytes = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:hybrid-ed25519");
-            let pq_xi = expand_fixed::<32>(&*gen_seed, b"x0k-upgrade-key:v1:hybrid-ml-dsa-65");
+            let ed_bytes = expand_fixed::<32>(&*gen_seed, &role.info("hybrid-ed25519"));
+            let pq_xi = expand_fixed::<32>(&*gen_seed, &role.info("hybrid-ml-dsa-65"));
             let (ml_dsa_public, ml_dsa_secret) = ml_dsa_65::KG::keygen_from_seed(&pq_xi);
             Ok(UpgradeSigningKey::HybridEd25519MlDsa65 {
                 ed25519: Ed25519SigningKey::from_bytes(&ed_bytes),
@@ -319,8 +366,22 @@ impl SuiteVerifier for CompositeSuiteVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use x0k_identity_types::crypto_upgrade::{CryptoUpgradeFact, UpgradeHistory};
+    use x0k_identity_types::crypto_upgrade::{upgrade_anchor, ChainAnchor, CryptoUpgradeFact, UpgradeAnchor, UpgradeHistory};
+    use x0k_identity_types::succession::{RootPin, RotationAnchorStatement};
     use x0k_identity_types::Timestamp;
+
+    /// The chain anchor the pin rule finds for `commitment` in the v2
+    /// statement of the legacy identity whose DID key is `legacy`'s: outside
+    /// the defining crate, the one way to an anchor is through
+    /// `upgrade_anchor`, for the identity whose key signed the statement.
+    fn legacy_anchor(legacy: &ed25519_dalek::SigningKey, commitment: RotationCommitment) -> ChainAnchor {
+        let did_key = legacy.verifying_key().to_bytes();
+        let statement = RotationAnchorStatement::sign_v2(legacy, did_key, commitment);
+        match upgrade_anchor(did_key, RootPin::Legacy, &[statement], &[], &[]) {
+            UpgradeAnchor::Anchored(anchor) => anchor,
+            other => panic!("a legacy v2 statement did not anchor: {other:?}"),
+        }
+    }
 
     fn test_seed() -> [u8; 64] {
         crate::SeedPhrase::from_phrase(
@@ -328,6 +389,51 @@ mod tests {
         )
         .unwrap()
         .to_seed("")
+    }
+
+    /// The rotation role derives the keys genesis commitments name: every
+    /// genesis since the upgrade keys landed published a commitment to a key
+    /// derived under this info, so a drift here strands them. Each vector is
+    /// such a key's commitment for the fixture seed.
+    #[test]
+    fn the_rotation_role_derives_the_keys_genesis_commitments_name() {
+        let seed = test_seed();
+        for (generation, suite, commitment) in [
+            (0, SignatureSuite::SlhDsaSha2_128s, "sha256:18d051705bd972a5de3121ae02a65861ffae62b2b7969a390030df7ab0ee1f30"),
+            (1, SignatureSuite::MlDsa65, "sha256:c565c9ca8f2d598f221050995c25baee6d59e2575bf3375ee87085e3b94fdaea"),
+            (2, SignatureSuite::Es384, "sha256:27c8863f169302858dcff26d77025448495d3ed615a0f2c73fb369776c21edd0"),
+            (3, SignatureSuite::HybridEd25519MlDsa65, "sha256:fd8549953297dcd97fdc47483030d8bc9658409ebc11ba4184cc7f364fc4e1b8"),
+            (4, SignatureSuite::Ed25519, "sha256:01d579529cf84b0e67ccfaee23cd1f08affc0eda0ba1d400b1cff42d3bd81096"),
+        ] {
+            let key = derive_upgrade_key(&seed, generation, suite).unwrap();
+            assert_eq!(
+                key.commitment(CommitmentHash::Sha256).unwrap().to_prefixed_string().as_deref(),
+                Some(commitment),
+                "the rotation key at generation {generation} under {suite:?} drifted"
+            );
+        }
+        assert_eq!(
+            default_genesis_commitment(&seed).to_prefixed_string().as_deref(),
+            Some("sha256:18d051705bd972a5de3121ae02a65861ffae62b2b7969a390030df7ab0ee1f30")
+        );
+    }
+
+    /// At one generation and suite, the operating root an upgrade installs is
+    /// never the cold rotation key.
+    #[test]
+    fn the_operating_role_never_derives_the_rotation_key() {
+        let seed = test_seed();
+        for suite in [
+            SignatureSuite::Ed25519,
+            SignatureSuite::Es384,
+            SignatureSuite::MlDsa65,
+            SignatureSuite::SlhDsaSha2_128s,
+            SignatureSuite::HybridEd25519MlDsa65,
+        ] {
+            let rotation = derive_upgrade_key(&seed, 1, suite).unwrap().public_key();
+            let operating = derive_operating_upgrade_key(&seed, 1, suite).unwrap().public_key();
+            assert_ne!(rotation, operating, "under {suite:?} the operating root is the cold key");
+        }
     }
 
     /// Claim (`architecture:identity` §7): Real NIST FIPS 205 (SLH-DSA-SHA2-128s),
@@ -403,7 +509,7 @@ mod tests {
             CryptoUpgradeFact::decode(&up2.encode()).unwrap(),
         ];
 
-        let history = UpgradeHistory::fold(commit_0.clone(), &decoded, &verifier);
+        let history = UpgradeHistory::fold(&legacy_anchor(&crate::rotation_root(&seed), commit_0.clone()), &decoded, &verifier);
         assert_eq!(history.generation(), 3);
         assert_eq!(history.pinned_commitment(), &commit_3);
         assert!(history.is_suite_retired(SignatureSuite::Ed25519));

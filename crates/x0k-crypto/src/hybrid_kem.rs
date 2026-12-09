@@ -10,6 +10,7 @@
 //! Legacy `KemSuite::X25519` recipients remain supported for mixed-fleet rollout,
 //! using the same `0KKE` v1 envelope framing with explicit suite tags.
 
+#![allow(deprecated)] // aes-gcm 0.10 pins generic-array 0.14
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,

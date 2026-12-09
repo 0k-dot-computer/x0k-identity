@@ -75,8 +75,7 @@ second spelling of a record reads as the same terms.
 ```rust {#terms}
 //! Device certificates a rootless admitter signs under the owner's
 //! enrollment grant, the owner's revocation of a grant, and the rule that
-//! decides which of them count
-//! (`corpora/x0k/implementation/trust-mesh/enrollment-delegation.md`).
+//! decides which of them count.
 
 use std::collections::{BTreeMap, BTreeSet};
 

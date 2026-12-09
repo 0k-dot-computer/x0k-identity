@@ -1,8 +1,7 @@
 //! Corpus root keys — the keypair a corpus namespace *is*.
 //!
-//! `corpora/x0k/decisions/architecture/production/corpus-boundaries.md`
-//! § "Amendment — 2026-09-21: a corpus is an owned namespace, rooted in its
-//! owner" decides two things this module realizes.
+//! x0k's corpus-boundaries decision, which makes a corpus an owned namespace
+//! rooted in its owner, decides two things this module realizes.
 //!
 //! **A corpus namespace is willow's *owned* form.** Willow distinguishes a
 //! *communal* namespace, where each subspace's authority is its own device key
@@ -210,7 +209,7 @@ mod tests {
         );
     }
 
-    /// Ownedness is the property the whole amendment rests on: willow reads
+    /// Ownedness is the property the whole corpus-root design rests on: willow reads
     /// the last byte's parity, odd = owned. Every corpus root must land there.
     #[test]
     fn every_root_is_owned_form() {

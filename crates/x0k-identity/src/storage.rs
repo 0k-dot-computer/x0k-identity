@@ -49,7 +49,7 @@ fn stored_identity_data(identity: &Identity) -> StoredIdentityData {
         version: 1,
         // The lineage travels with the DID it decides. Written on every save,
         // so a store is never ambiguous about which derivation its seed takes;
-        // only a file predating the amendment omits it, and absence reads as
+        // only a file predating the succession model omits it, and absence reads as
         // legacy.
         root_scheme: Some(identity.root_scheme().as_str().to_string()),
         key_epoch: identity.epoch(),

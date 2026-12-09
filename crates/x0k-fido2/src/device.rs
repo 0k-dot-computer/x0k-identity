@@ -113,7 +113,7 @@ pub fn open_device() -> Result<FidoKeyHid, Fido2Error> {
 /// Open a specific FIDO2 device by HID params
 pub fn open_device_by_info(info: &HidInfo) -> Result<FidoKeyHid, Fido2Error> {
     let cfg = device_cfg();
-    let device = FidoKeyHidFactory::create_by_params(&[info.param.clone()], &cfg)
+    let device = FidoKeyHidFactory::create_by_params(std::slice::from_ref(&info.param), &cfg)
         .map_err(|e| Fido2Error::Ctap2(format!("Failed to open device: {}", e)))?;
 
     info!("Opened FIDO2 device: {}", info.product_string);

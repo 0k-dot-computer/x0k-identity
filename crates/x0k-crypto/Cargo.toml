@@ -1,6 +1,6 @@
 [package]
 name = "x0k-crypto"
-version = "0.1.0"
+version = "0.2.1"
 edition = { workspace = true }
 license = "MIT"
 description = "BIP39 key hierarchy, post-quantum signature/KEM suites, and encrypted key storage for x0k"
@@ -11,16 +11,14 @@ keywords = ["identity", "did-key", "post-quantum", "fido2", "webauthn"]
 [lib]
 name = "x0k_crypto"
 
-# Cryptographic primitives + x0k runtime constants — extracted from x0k-core
-# so consumers (identity, session, trust_mesh, daemon) can depend on these
-# neutral leaves directly and avoid cascading rebuilds when unrelated parts
-# of x0k-core change.
+# Cryptographic primitives and x0k runtime constants, as neutral leaves that
+# identity, session, trust-mesh and daemon code depend on directly.
 [dependencies]
 # Canonical type definitions (NodeId, Did, CryptoSignature, SignatureAlgorithm)
-x0k-identity-types = { path = "../x0k-identity-types", default-features = false , version = "0.1.0" }
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false , version = "0.2.1" }
 
 # Identity / signing
-bip39 = "2.0"
+bip39 = { version = "2.0", features = ["zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["serde"] }
 # Post-quantum and interim stronger signature suites for in-protocol crypto upgrades (architecture:identity §7)
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768", "default-rng"] }
@@ -48,21 +46,24 @@ hkdf = "0.12"
 sha2 = "0.10"
 
 # FIDO2 hardware-key-derived secure storage (feature-gated)
-x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.1.0" }
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.2.1" }
 
 # Serialization / errors / async
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
-async-trait = { workspace = true }
-tokio = { workspace = true }
+async-trait = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+
 [features]
-default = []
+default = [ "tokio-fs"]
+tokio-fs = ["dep:tokio", "dep:async-trait"]
 x0k-integration = [] # severed in this publication: its dependency is not published; enabling it does not build
-fido2 = ["dep:x0k-fido2"]
+fido2 = ["dep:x0k-fido2", "tokio-fs"]
 
 [dev-dependencies]
 tempfile = "3.0"

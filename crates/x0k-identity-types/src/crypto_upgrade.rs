@@ -488,6 +488,11 @@ pub enum UpgradeRefusal {
     UnsupportedSuite(SignatureSuite),
     #[error("verifier does not support commitment hash {0:?}")]
     UnsupportedHash(CommitmentHash),
+    /// Two facts at one generation verify under the pinned commitment and
+    /// differ in what they do: the committed cold key signed both, so the
+    /// chain halts before that generation rather than pick one.
+    #[error("two upgrade facts that differ in content verify at one generation; the chain halts before it")]
+    Equivocation,
 }
 
 /// Pluggable signature verifier for [`UpgradeHistory::fold`].
@@ -570,6 +575,7 @@ pub struct CryptoUpgradeFact {
 impl CryptoUpgradeFact {
     /// Construct and sign an upgrade fact using an arbitrary signing closure
     /// (works for Ed25519, ES384, ML-DSA, SLH-DSA, hybrids, or hardware signers).
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_with<F>(
         generation: u64,
         valid_time: Timestamp,
@@ -725,7 +731,7 @@ impl CryptoUpgradeFact {
 /// pre-rotation upgrade facts (`architecture:identity` §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeHistory {
-    initial_commitment: RotationCommitment,
+    anchor: ChainAnchor,
     pinned_commitment: RotationCommitment,
     accepted: Vec<CryptoUpgradeFact>,
     retired_suites: BTreeSet<SignatureSuite>,
@@ -735,10 +741,28 @@ pub struct UpgradeHistory {
 }
 
 impl UpgradeHistory {
-    /// Fold observed `facts` starting from `initial_commitment` (pinned from a
-    /// v2 rotation anchor statement).
+    /// Fold observed `facts` starting from `anchor`, the commitment
+    /// [`upgrade_anchor`] found under the reader's pin. Facts at one
+    /// generation that differ only in `valid_time` are one fact, the lowest
+    /// by id standing for it; two that differ in content halt the chain
+    /// before that generation ([`UpgradeRefusal::Equivocation`]).
+    ///
+    /// The fold trusts `verifier`: once a generation's committed key is
+    /// revealed, a verifier that accepts any signature lets anyone forge
+    /// that generation. Readers pass a verifier that checks every suite it
+    /// accepts.
+    ///
+    /// A raw commitment starts no chain, so no caller reaches applied
+    /// retirements but by the pin rule:
+    ///
+    /// ```compile_fail,E0308
+    /// use x0k_identity_types::crypto_upgrade::{DefaultSuiteVerifier, RotationCommitment, UpgradeHistory};
+    /// fn from_a_raw_commitment(commitment: &RotationCommitment) -> UpgradeHistory {
+    ///     UpgradeHistory::fold(commitment, &[], &DefaultSuiteVerifier)
+    /// }
+    /// ```
     pub fn fold(
-        initial_commitment: RotationCommitment,
+        anchor: &ChainAnchor,
         facts: &[CryptoUpgradeFact],
         verifier: &dyn SuiteVerifier,
     ) -> Self {
@@ -747,7 +771,7 @@ impl UpgradeHistory {
             by_generation.entry(fact.generation).or_default().push(fact);
         }
 
-        let mut pinned_commitment = initial_commitment.clone();
+        let mut pinned_commitment = anchor.commitment.clone();
         let mut accepted = Vec::new();
         let mut retired_suites = BTreeSet::new();
         let mut active_operating_root = None;
@@ -769,10 +793,20 @@ impl UpgradeHistory {
             if valid.is_empty() {
                 break;
             }
-            // Deterministic, order-insensitive tiebreak if two valid facts
-            // exist at the same generation.
+            // Lowest id first, so the fact kept for each content is the same
+            // in every arrival order.
             valid.sort_by_key(|(id, _)| *id);
-            let winner = valid[0].1.clone();
+            let mut distinct: Vec<&CryptoUpgradeFact> = Vec::new();
+            for (_, fact) in &valid {
+                if !distinct.iter().any(|kept| same_content(kept, fact)) {
+                    distinct.push(*fact);
+                }
+            }
+            if distinct.len() > 1 {
+                refusals.push((next_gen, UpgradeRefusal::Equivocation));
+                break;
+            }
+            let winner = distinct[0].clone();
             pinned_commitment = winner.next_rotation_commitment.clone();
             for suite in &winner.retire_suites {
                 retired_suites.insert(*suite);
@@ -788,7 +822,7 @@ impl UpgradeHistory {
         }
 
         Self {
-            initial_commitment,
+            anchor: anchor.clone(),
             pinned_commitment,
             accepted,
             retired_suites,
@@ -799,7 +833,23 @@ impl UpgradeHistory {
     }
 
     pub fn initial_commitment(&self) -> &RotationCommitment {
-        &self.initial_commitment
+        &self.anchor.commitment
+    }
+
+    /// The anchor this chain folded from: the identity it was found for and
+    /// the pin it was found under.
+    pub fn anchor(&self) -> &ChainAnchor {
+        &self.anchor
+    }
+
+    /// This chain as the chain of the owner whose DID key is `did_key`,
+    /// read under `pin`, when it was found for that key under that kind of
+    /// pin; `None` for any other identity or pin, which this chain says
+    /// nothing about. Every reader that applies a chain's retirements or its
+    /// operating root to an owner takes an [`OwnerUpgrades`], so goes through
+    /// here.
+    pub fn for_identity(&self, did_key: [u8; 32], pin: crate::succession::RootPin) -> Option<OwnerUpgrades<'_>> {
+        (self.anchor.did_key == did_key && self.anchor.pin == pin).then_some(OwnerUpgrades { history: self })
     }
 
     /// Current pinned commitment that the next upgrade (`generation() + 1`)
@@ -849,6 +899,332 @@ impl UpgradeHistory {
     }
 }
 
+impl CryptoUpgradeFact {
+    /// Whether this fact verifies as the next upgrade after `commitment`: its
+    /// revealed key is the committed one and signed it. It applies no
+    /// retirement; a signer checks its own fact with it before publishing.
+    pub fn verify_against(&self, commitment: &RotationCommitment, verifier: &dyn SuiteVerifier) -> Result<(), UpgradeRefusal> {
+        verify_candidate(self, commitment, &BTreeSet::new(), verifier)
+    }
+}
+
+/// Whether two facts at one generation do the same thing: the same revealed
+/// key, next commitment, new operating root, retired suites and frontier
+/// digest, whatever `valid_time` each states.
+fn same_content(one: &CryptoUpgradeFact, other: &CryptoUpgradeFact) -> bool {
+    one.revealed_rotation_key == other.revealed_rotation_key
+        && one.next_rotation_commitment == other.next_rotation_commitment
+        && one.new_operating_root == other.new_operating_root
+        && one.retire_suites == other.retire_suites
+        && one.frontier_digest == other.frontier_digest
+}
+
+/// An upgrade chain matched to its owner: only
+/// [`UpgradeHistory::for_identity`] makes one, from the owner's DID key and
+/// pin, so a reader that takes one has said whose chain it applies.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerUpgrades<'a> {
+    history: &'a UpgradeHistory,
+}
+
+impl<'a> OwnerUpgrades<'a> {
+    /// The owner's chain.
+    pub fn history(&self) -> &'a UpgradeHistory {
+        self.history
+    }
+
+    /// The owner's DID key.
+    pub fn did_key(&self) -> [u8; 32] {
+        self.history.anchor.did_key
+    }
+}
+
+/// The commitment an upgrade chain folds from, as the anchor rule found it,
+/// with the DID key of the identity it was found for and the pin it was
+/// found under. Only [`upgrade_anchor`] constructs one, so a caller holding a
+/// raw commitment cannot start a chain; and a chain applies only to the
+/// identity and the kind of pin it was found under
+/// ([`UpgradeHistory::for_identity`], `KeyHistory::with_upgrade_history`),
+/// so an anchor a caller mints for its own key retires nothing of anyone
+/// else's.
+///
+/// ```compile_fail,E0451
+/// use x0k_identity_types::crypto_upgrade::{ChainAnchor, RotationCommitment};
+/// use x0k_identity_types::succession::RootPin;
+/// fn from_a_raw_commitment(did_key: [u8; 32], commitment: RotationCommitment) -> ChainAnchor {
+///     ChainAnchor { did_key, pin: RootPin::Legacy, commitment }
+/// }
+/// ```
+///
+/// The one way to an anchor is a statement the pin covers: here a legacy
+/// identity's, whose DID key is its rotation root, so its statement names
+/// that key as its rotation root. A pinned identity's statement, or its
+/// genesis as the DID key or a device it certified wrote it, names another
+/// root, and read under the legacy pin it anchors nothing. A genesis a
+/// writer the reader cannot place wrote blocks, and names the writer.
+///
+/// ```
+/// use ed25519_dalek::SigningKey;
+/// use x0k_identity_types::crypto_upgrade::{
+///     upgrade_anchor, CommitmentHash, DefaultSuiteVerifier, RotationCommitment, TaggedPublicKey, Unanchored, UpgradeAnchor,
+///     UpgradeHistory,
+/// };
+/// use x0k_identity_types::succession::{RootPin, RotationAnchorStatement, SuccessionFact};
+/// let legacy = SigningKey::from_bytes(&[7; 32]);
+/// let did_key = legacy.verifying_key().to_bytes();
+/// let commitment = RotationCommitment::of_key(&TaggedPublicKey::ed25519([9; 32]), CommitmentHash::Sha256).unwrap();
+/// let statement = RotationAnchorStatement::sign_v2(&legacy, did_key, commitment.clone());
+/// let UpgradeAnchor::Anchored(anchor) = upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &[], &[]) else { panic!("anchored") };
+/// let pinned = RotationAnchorStatement::sign_v2(&legacy, [3; 32], commitment.clone());
+/// assert!(matches!(upgrade_anchor(did_key, RootPin::Legacy, &[pinned, statement.clone()], &[], &[]), UpgradeAnchor::Unanchored(_)));
+/// let cold = SigningKey::from_bytes(&[3; 32]);
+/// let genesis = SuccessionFact::genesis(&cold, did_key);
+/// assert_eq!(
+///     upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &[(did_key, genesis.clone())], &[]),
+///     UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity)
+/// );
+/// let writer = cold.verifying_key().to_bytes();
+/// assert_eq!(
+///     upgrade_anchor(did_key, RootPin::Legacy, &[statement], &[(writer, genesis)], &[]),
+///     UpgradeAnchor::Unanchored(Unanchored::UnresolvedGenesis { writer })
+/// );
+/// assert_eq!((anchor.did_key(), anchor.pin(), anchor.commitment()), (did_key, RootPin::Legacy, &commitment));
+/// assert_eq!(UpgradeHistory::fold(&anchor, &[], &DefaultSuiteVerifier).generation(), 0);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainAnchor {
+    did_key: [u8; 32],
+    pin: crate::succession::RootPin,
+    commitment: RotationCommitment,
+}
+
+impl ChainAnchor {
+    /// The commitment the chain's first upgrade reveals the key of.
+    pub fn commitment(&self) -> &RotationCommitment {
+        &self.commitment
+    }
+
+    /// The DID key of the identity this anchor was found for.
+    pub fn did_key(&self) -> [u8; 32] {
+        self.did_key
+    }
+
+    /// The pin this anchor was found under: [`crate::succession::RootPin::Legacy`]
+    /// while only a legacy identity's DID key anchors a chain.
+    pub fn pin(&self) -> crate::succession::RootPin {
+        self.pin
+    }
+}
+
+/// Where an identity's upgrade chain starts, under the pin the reader holds
+/// for it ([`upgrade_anchor`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeAnchor {
+    /// The one commitment the chain folds from.
+    Anchored(ChainAnchor),
+    /// No chain, and no upgrade applies.
+    Unanchored(Unanchored),
+    /// Two or more different commitments in v2 statements the DID key
+    /// signed, sorted by their encoding. No upgrade applies: the DID key
+    /// signed both, and nothing the pin covers says which is the owner's.
+    Disputed(Vec<RotationCommitment>),
+}
+
+/// Why an identity's upgrade chain has no anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanchored {
+    /// The reader holds no pin for the identity, so nothing it holds covers
+    /// a commitment.
+    Unpinned,
+    /// The identity is pinned by its rotation root, and the pin carries no
+    /// commitment: a v2 statement is the hot DID key's word alone, so none
+    /// anchors a chain the cold root has not.
+    NotInPin,
+    /// A legacy identity whose DID key signed no v2 statement.
+    NoStatement,
+    /// Read under the legacy pin, but a statement the DID key signed, or a
+    /// genesis the DID key or a device it ever certified wrote, names another
+    /// rotation root: the identity is pinned, and the legacy pin does not
+    /// apply to it.
+    PinnedIdentity,
+    /// Read under the legacy pin, a genesis naming the DID key as its
+    /// operating root under another rotation root is held, and `writer`, the
+    /// key that wrote it, is neither the DID key nor a key any certificate
+    /// the DID key signed among the device facts held was found for. The
+    /// reader cannot place the writer: a stranger and the owner's device
+    /// whose certificate has not reached it read alike. Nothing anchors until
+    /// it can. With more than one such writer, the least is named.
+    UnresolvedGenesis {
+        /// The key that wrote the genesis.
+        writer: [u8; 32],
+    },
+    /// Read under the legacy pin, the geneses the DID key and the devices it
+    /// ever certified wrote name two or more rotation roots for it. None is
+    /// chosen, by time or any other order, and nothing anchors.
+    DisagreeingGenesis,
+}
+
+impl UpgradeAnchor {
+    /// The commitment the chain folds from, when there is one.
+    pub fn commitment(&self) -> Option<&RotationCommitment> {
+        match self {
+            Self::Anchored(anchor) => Some(&anchor.commitment),
+            Self::Unanchored(_) | Self::Disputed(_) => None,
+        }
+    }
+}
+
+/// **The anchor rule.** Where the upgrade chain of the identity whose DID
+/// key is `did_key` starts, read under `pin` from `statements`, the rotation
+/// anchor statements held for it, `successions`, the succession facts held
+/// for it, each beside the key that wrote it, and `devices`, every device
+/// fact held, each in any order. Only the geneses among `successions` are
+/// read; `devices` place their writers.
+///
+/// - [`crate::succession::RootPin::Pinned`] — none. Under the pin no upgrade applies until the
+///   pin carries the commitment. A v2 statement is signed by the DID key,
+///   the hot key the rotation root exists to outlast: one a thief of that
+///   key wrote would otherwise anchor a chain that retires the owner's
+///   suites, and a rival one would undo the owner's own retirement.
+/// - [`crate::succession::RootPin::Legacy`] — the v2 statements the DID key signed. A legacy
+///   identity's DID key is its rotation root and its operating root
+///   ([`crate::succession::KeyAnchor::legacy`]), so whoever holds that key
+///   already controls the identity everywhere, and its signature is the
+///   pin's own word; refusing it would only leave a legacy owner unable to
+///   ever upgrade. A second distinct commitment among them is a dispute
+///   ([`UpgradeAnchor::Disputed`]), which applies no upgrade. Such an anchor
+///   stands on an Ed25519 signature, so it holds only until Ed25519 itself is
+///   broken: a forger of the DID key's signatures can sign a rival
+///   statement, dispute the chain and so undo its retirement of Ed25519.
+///   Only a commitment the pin carries makes a chain final.
+/// - [`crate::succession::RootPin::Unpinned`] — none.
+///
+/// Under the legacy pin, the geneses in `successions` that name the DID key
+/// as their operating root under another rotation root (those
+/// [`crate::succession::KeyAnchor::from_genesis`] reads) decide first. A
+/// pinned identity created before its genesis wrote a statement holds that
+/// genesis alone, signed by its cold root and written by its own node, so a
+/// caller that reads it under the legacy pin, holding the genesis, gets no
+/// chain from a thief of its DID key. A genesis is signed by the rotation
+/// root it names, so any key can mint one naming a DID key; what places it
+/// is its writer.
+///
+/// - A genesis counts when the DID key wrote it, or a key that any
+///   certificate the DID key signed was found for, as the device registry
+///   folds them from every fact in `devices` against the DID key alone
+///   ([`crate::device_cert::DeviceRegistry::certified_keys`]). Revocations
+///   and later certificates are ignored for this read: a revocation does
+///   not unmake what a device wrote while certified, and a thief holding the
+///   DID key could sign one to un-count the owner's genesis. A writer's
+///   certificate is not judged by when it was issued, since the writer
+///   controls the time it writes under. Erring this way only makes an
+///   identity read as pinned, which fails closed against the holder of the
+///   DID key, who on a legacy identity holds the anchor anyway.
+/// - Counted geneses naming two or more rotation roots halt the read
+///   ([`Unanchored::DisagreeingGenesis`]): "ever certified" includes a
+///   device a thief certified with the DID key after the theft, and no
+///   order among the geneses is trusted.
+/// - A genesis any other writer wrote blocks
+///   ([`Unanchored::UnresolvedGenesis`], naming the writer): the reader
+///   cannot tell a stranger from the owner's device whose certificate has
+///   not reached it yet.
+/// - Otherwise, one counted genesis, or a statement the DID key signed (v1
+///   or v2) naming a rotation root other than the DID key, shows the
+///   identity is pinned, and nothing anchors
+///   ([`Unanchored::PinnedIdentity`]).
+///
+/// So the guard protects only an identity whose owner pinned before its
+/// DID key was stolen: a thief holding the DID key of an identity that
+/// holds no genesis and no such statement reads as its legacy owner, and
+/// its statement anchors.
+///
+/// A v1 statement carries no commitment, so it neither starts a chain nor
+/// undoes one.
+pub fn upgrade_anchor(
+    did_key: [u8; 32],
+    pin: crate::succession::RootPin,
+    statements: &[crate::succession::RotationAnchorStatement],
+    successions: &[([u8; 32], crate::succession::SuccessionFact)],
+    devices: &[crate::device_cert::DeviceFact],
+) -> UpgradeAnchor {
+    use crate::succession::RootPin;
+    match pin {
+        RootPin::Unpinned => UpgradeAnchor::Unanchored(Unanchored::Unpinned),
+        RootPin::Pinned(_) => UpgradeAnchor::Unanchored(Unanchored::NotInPin),
+        RootPin::Legacy => {
+            let signed: Vec<_> = statements.iter().filter(|statement| statement.verify(did_key)).collect();
+            let stated_elsewhere = signed.iter().any(|statement| statement.rotation_root != did_key);
+            match genesis_reading(did_key, successions, devices) {
+                GenesisReading::Disagreeing => return UpgradeAnchor::Unanchored(Unanchored::DisagreeingGenesis),
+                GenesisReading::Unresolved(writer) => return UpgradeAnchor::Unanchored(Unanchored::UnresolvedGenesis { writer }),
+                GenesisReading::Pinned => return UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity),
+                GenesisReading::None if stated_elsewhere => return UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity),
+                GenesisReading::None => {}
+            }
+            let mut commitments: Vec<RotationCommitment> =
+                signed.iter().filter_map(|statement| statement.next_rotation_commitment.clone()).collect();
+            commitments.sort_by_key(RotationCommitment::encode);
+            commitments.dedup();
+            match commitments.len() {
+                0 => UpgradeAnchor::Unanchored(Unanchored::NoStatement),
+                1 => UpgradeAnchor::Anchored(ChainAnchor { did_key, pin, commitment: commitments.remove(0) }),
+                _ => UpgradeAnchor::Disputed(commitments),
+            }
+        }
+    }
+}
+
+/// What the geneses held for a DID key say under the legacy pin
+/// ([`upgrade_anchor`]).
+enum GenesisReading {
+    /// No genesis names the DID key under another rotation root.
+    None,
+    /// The counted geneses name one other rotation root.
+    Pinned,
+    /// The counted geneses name two or more.
+    Disagreeing,
+    /// A genesis naming another rotation root, written by the least key
+    /// nothing held places.
+    Unresolved([u8; 32]),
+}
+
+/// Read every genesis in `successions` naming `did_key` as its operating
+/// root under another rotation root, against every certificate in `devices`
+/// the DID key signed, revoked or not.
+fn genesis_reading(
+    did_key: [u8; 32],
+    successions: &[([u8; 32], crate::succession::SuccessionFact)],
+    devices: &[crate::device_cert::DeviceFact],
+) -> GenesisReading {
+    use crate::succession::{KeyAnchor, KeyHistory};
+    let naming: Vec<([u8; 32], KeyAnchor)> = successions
+        .iter()
+        .filter_map(|(writer, fact)| Some((*writer, KeyAnchor::from_genesis(fact)?)))
+        .filter(|(_, anchor)| anchor.genesis_operating_root == did_key && anchor.rotation_root != did_key)
+        .collect();
+    if naming.is_empty() {
+        return GenesisReading::None;
+    }
+    let registry = crate::device_cert::DeviceRegistry::fold(&KeyHistory::genesis(KeyAnchor::legacy(did_key)), devices);
+    let ever_certified: BTreeSet<[u8; 32]> = registry.certified_keys().copied().collect();
+    let mut rotation_roots = BTreeSet::new();
+    let mut unplaced = BTreeSet::new();
+    for (writer, anchor) in naming {
+        if writer == did_key || ever_certified.contains(&writer) {
+            rotation_roots.insert(anchor.rotation_root);
+        } else {
+            unplaced.insert(writer);
+        }
+    }
+    if rotation_roots.len() > 1 {
+        return GenesisReading::Disagreeing;
+    }
+    match unplaced.first() {
+        Some(writer) => GenesisReading::Unresolved(*writer),
+        None => GenesisReading::Pinned,
+    }
+}
+
 fn verify_candidate(
     fact: &CryptoUpgradeFact,
     pinned: &RotationCommitment,
@@ -878,7 +1254,7 @@ struct UpgradeWireCursor;
 
 impl UpgradeWireCursor {
     fn fixed<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], UpgradeEncodingError> {
-        let current: &[u8] = *rest;
+        let current: &[u8] = rest;
         let (head, tail) = current.split_first_chunk::<N>().ok_or(UpgradeEncodingError::BadLength)?;
         *rest = tail;
         Ok(*head)
@@ -908,6 +1284,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain anchor straight from `commitment`: the fold's own tests reach
+    /// the private constructor; no other crate can.
+    fn anchor(commitment: RotationCommitment) -> ChainAnchor {
+        ChainAnchor { did_key: [0x0A; 32], pin: crate::succession::RootPin::Legacy, commitment }
+    }
 
     /// Test verifier that verifies Ed25519 natively and simulates future suites
     /// (ML-DSA-65, SLH-DSA-SHA2-128s, and a hypothetical Unknown(99) 2035 suite)
@@ -1013,7 +1395,7 @@ mod tests {
 
         // Order-insensitive fold: supply upgrade_2 before upgrade_1.
         let history = UpgradeHistory::fold(
-            commit_1.clone(),
+            &anchor(commit_1.clone()),
             &[decoded_2, decoded_1],
             &MultiSuiteTestVerifier,
         );
@@ -1048,7 +1430,7 @@ mod tests {
         .unwrap();
 
         let with_forgery = UpgradeHistory::fold(
-            commit_1.clone(),
+            &anchor(commit_1.clone()),
             &[upgrade_1.clone(), upgrade_2.clone(), forged_gen3_ed],
             &MultiSuiteTestVerifier,
         );
@@ -1061,7 +1443,7 @@ mod tests {
 
         // And DefaultSuiteVerifier fails closed on an unsupported PQ suite rather
         // than accepting or misparsing it.
-        let fail_closed = UpgradeHistory::fold(commit_1, &[upgrade_1], &DefaultSuiteVerifier);
+        let fail_closed = UpgradeHistory::fold(&anchor(commit_1), &[upgrade_1], &DefaultSuiteVerifier);
         assert_eq!(fail_closed.generation(), 0);
         assert_eq!(
             fail_closed.refusals(),
@@ -1099,7 +1481,7 @@ mod tests {
         )
         .unwrap();
 
-        let history = UpgradeHistory::fold(pinned.clone(), &[impostor_fact], &DefaultSuiteVerifier);
+        let history = UpgradeHistory::fold(&anchor(pinned.clone()), &[impostor_fact], &DefaultSuiteVerifier);
         assert_eq!(history.generation(), 0);
         assert_eq!(history.pinned_commitment(), &pinned);
         assert_eq!(history.refusals(), &[(1, UpgradeRefusal::CommitmentMismatch)]);
@@ -1115,9 +1497,400 @@ mod tests {
             None,
         )
         .unwrap();
-        let ok_history = UpgradeHistory::fold(pinned, &[genuine_fact], &DefaultSuiteVerifier);
+        let ok_history = UpgradeHistory::fold(&anchor(pinned), &[genuine_fact], &DefaultSuiteVerifier);
         assert_eq!(ok_history.generation(), 1);
         assert_eq!(ok_history.pinned_commitment(), &next_commit);
+    }
+
+    /// Two facts the committed cold key signed at one generation that differ
+    /// in content halt the chain there, named, in either order. Two that
+    /// differ only in `valid_time`, as two runs of one upgrade do, are one
+    /// fact, and the chain advances by the lowest by id (control).
+    #[test]
+    fn an_equivocation_at_one_generation_halts_the_chain() {
+        let cold = SigningKey::from_bytes(&[41; 32]);
+        let revealed = TaggedPublicKey::ed25519(cold.verifying_key().to_bytes());
+        let pinned = RotationCommitment::of_key(&revealed, CommitmentHash::Sha256).unwrap();
+        let next = |seed: u8| {
+            RotationCommitment::of_key(&TaggedPublicKey::ed25519([seed; 32]), CommitmentHash::Sha256).unwrap()
+        };
+        let sign = |seed: u8, at: u64| {
+            CryptoUpgradeFact::sign_ed25519(&cold, 1, Timestamp::from(at), next(seed), None, vec![SignatureSuite::Es256], None)
+                .unwrap()
+        };
+        let (one, other) = (sign(1, 1_000), sign(2, 1_000));
+        for facts in [[one.clone(), other.clone()], [other.clone(), one.clone()]] {
+            let history = UpgradeHistory::fold(&anchor(pinned.clone()), &facts, &DefaultSuiteVerifier);
+            assert_eq!(history.generation(), 0, "an equivocation advanced the chain");
+            assert!(!history.is_suite_retired(SignatureSuite::Es256));
+            assert_eq!(history.refusals(), &[(1, UpgradeRefusal::Equivocation)]);
+        }
+        let rerun = sign(1, 2_000);
+        let lowest = [&one, &rerun]
+            .into_iter()
+            .min_by_key(|fact| <[u8; 32]>::from(Sha256::digest(fact.encode())))
+            .unwrap()
+            .clone();
+        for facts in [[one.clone(), rerun.clone()], [rerun.clone(), one.clone()]] {
+            let history = UpgradeHistory::fold(&anchor(pinned.clone()), &facts, &DefaultSuiteVerifier);
+            assert_eq!(history.generation(), 1, "two runs differing only in valid_time halted the chain");
+            assert_eq!(history.accepted(), &[lowest.clone()], "another run stood for the generation");
+            assert!(history.refusals().is_empty());
+        }
+    }
+
+    /// A thief of a pinned identity's DID key signs a v2 statement naming
+    /// the DID key as its rotation root; a caller reading the identity under
+    /// the legacy pin gets no anchor, since a statement the DID key signed
+    /// names the identity's real rotation root.
+    #[test]
+    fn a_pinned_identity_read_under_the_legacy_pin_anchors_nothing() {
+        use crate::succession::{RootPin, RotationAnchorStatement};
+        let did = SigningKey::from_bytes(&[0x70; 32]);
+        let did_key = did.verifying_key().to_bytes();
+        let cold = [0x71; 32];
+        let commitment = |key: [u8; 32]| RotationCommitment::of_key(&TaggedPublicKey::ed25519(key), CommitmentHash::Sha256).unwrap();
+        let owners = RotationAnchorStatement::sign(&did, cold);
+        let thiefs = RotationAnchorStatement::sign_v2(&did, did_key, commitment([0x72; 32]));
+        assert!(matches!(upgrade_anchor(did_key, RootPin::Legacy, &[thiefs.clone()], &[], &[]), UpgradeAnchor::Anchored(_)), "control: alone it reads as legacy");
+        for statements in [[owners.clone(), thiefs.clone()], [thiefs, owners]] {
+            assert_eq!(upgrade_anchor(did_key, RootPin::Legacy, &statements, &[], &[]), UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity));
+        }
+    }
+
+    /// A legacy identity whose DID key committed to a next key, and a
+    /// generation-1 upgrade that key signs.
+    fn legacy_identity_with_an_upgrade(
+        seed: u8,
+    ) -> (SigningKey, crate::succession::RotationAnchorStatement, RotationCommitment, CryptoUpgradeFact) {
+        let did = SigningKey::from_bytes(&[seed; 32]);
+        let did_key = did.verifying_key().to_bytes();
+        let next = SigningKey::from_bytes(&[seed.wrapping_add(1); 32]);
+        let commitment =
+            RotationCommitment::of_key(&TaggedPublicKey::ed25519(next.verifying_key().to_bytes()), CommitmentHash::Sha256).unwrap();
+        let statement = crate::succession::RotationAnchorStatement::sign_v2(&did, did_key, commitment.clone());
+        let following = RotationCommitment::of_key(&TaggedPublicKey::ed25519([seed.wrapping_add(2); 32]), CommitmentHash::Sha256).unwrap();
+        let upgrade =
+            CryptoUpgradeFact::sign_ed25519(&next, 1, Timestamp::from(1_000), following, None, vec![SignatureSuite::Ed25519], None).unwrap();
+        (did, statement, commitment, upgrade)
+    }
+
+    /// `issuer`'s certificate for the device key `device`, issued at `at`.
+    fn certificate(issuer: &SigningKey, device: [u8; 32], at: u64) -> crate::device_cert::DeviceFact {
+        use crate::device_cert::{device_id_of, DeviceCertificate, DeviceClassCode, DeviceFact};
+        DeviceFact::Certified(DeviceCertificate::issue(issuer, device, device_id_of(&device), DeviceClassCode::Workstation, Timestamp::from(at)))
+    }
+
+    /// `issuer`'s revocation of the device key `device`, dated `at`.
+    fn revocation(issuer: &SigningKey, device: [u8; 32], at: u64) -> crate::device_cert::DeviceFact {
+        use crate::device_cert::{DeviceFact, DeviceRevocation};
+        DeviceFact::Revoked(DeviceRevocation::issue(issuer, device, Timestamp::from(at)))
+    }
+
+    /// Every order of `items`.
+    fn every_order<T: Clone>(items: Vec<T>) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items];
+        }
+        let mut all = Vec::new();
+        for at in 0..items.len() {
+            let mut rest = items.clone();
+            let first = rest.remove(at);
+            for mut order in every_order(rest) {
+                order.insert(0, first.clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// Anyone can sign a genesis naming a legacy identity's DID key as its
+    /// operating root under a rotation root of their own. Written by a key no
+    /// certificate the DID key signed was found for (none held, or one
+    /// another key issued), it blocks the anchor and names its writer: the
+    /// reader cannot tell a stranger from the owner's device whose
+    /// certificate has not reached it. Without it the identity's statement
+    /// anchors and its upgrade applies (control).
+    #[test]
+    fn a_strangers_genesis_blocks_and_names_the_unverified_writer() {
+        use crate::succession::{RootPin, SuccessionFact};
+        let (did, statement, commitment, upgrade) = legacy_identity_with_an_upgrade(0x80);
+        let did_key = did.verifying_key().to_bytes();
+        let UpgradeAnchor::Anchored(anchor) = upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &[], &[]) else {
+            panic!("control: a legacy identity's statement anchors")
+        };
+        assert_eq!(anchor.commitment(), &commitment);
+        assert_eq!(UpgradeHistory::fold(&anchor, &[upgrade], &DefaultSuiteVerifier).generation(), 1, "control: its upgrade applies");
+        let stranger = SigningKey::from_bytes(&[0x84; 32]);
+        let writer = stranger.verifying_key().to_bytes();
+        let genesis = SuccessionFact::genesis(&stranger, did_key);
+        let another_owner = SigningKey::from_bytes(&[0x86; 32]);
+        for devices in [Vec::new(), vec![certificate(&another_owner, writer, 1)]] {
+            assert_eq!(
+                upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &[(writer, genesis.clone())], &devices),
+                UpgradeAnchor::Unanchored(Unanchored::UnresolvedGenesis { writer }),
+                "a genesis no certificate of the DID key's places did not block"
+            );
+        }
+    }
+
+    /// A pinned identity created before its genesis wrote a statement holds
+    /// its cold-signed genesis alone, written by its own node or a device it
+    /// certified, and a thief of its DID key signs a v2 statement naming the
+    /// DID key as its rotation root. Read under the legacy pin, the genesis
+    /// shows the identity is pinned, so nothing anchors. Another identity's
+    /// genesis, one naming the DID key as its own rotation root, and a later
+    /// succession the cold root signed show nothing.
+    #[test]
+    fn a_held_genesis_naming_another_rotation_root_makes_the_identity_pinned() {
+        use crate::succession::{RootPin, RotationAnchorStatement, SuccessionFact, SuccessionSigner};
+        let did = SigningKey::from_bytes(&[0x73; 32]);
+        let did_key = did.verifying_key().to_bytes();
+        let cold = SigningKey::from_bytes(&[0x74; 32]);
+        let device = [0x78; 32];
+        let devices = [certificate(&did, device, 1)];
+        let commitment = RotationCommitment::of_key(&TaggedPublicKey::ed25519([0x75; 32]), CommitmentHash::Sha256).unwrap();
+        let thiefs = RotationAnchorStatement::sign_v2(&did, did_key, commitment);
+        let genesis = SuccessionFact::genesis(&cold, did_key);
+        let unrelated = [
+            (did_key, SuccessionFact::genesis(&cold, [0x76; 32])),
+            (did_key, SuccessionFact::genesis(&did, did_key)),
+            (device, SuccessionFact::sign(&cold, SuccessionSigner::RotationRoot, Some(did_key), [0x77; 32], 1, crate::Timestamp::from(1))),
+        ];
+        assert!(
+            matches!(upgrade_anchor(did_key, RootPin::Legacy, &[thiefs.clone()], &unrelated, &devices), UpgradeAnchor::Anchored(_)),
+            "control: without the identity's genesis it reads as legacy"
+        );
+        for writer in [did_key, device] {
+            let mut held = unrelated.to_vec();
+            held.push((writer, genesis.clone()));
+            for successions in [held.clone(), held.into_iter().rev().collect()] {
+                assert_eq!(
+                    upgrade_anchor(did_key, RootPin::Legacy, &[thiefs.clone()], &successions, &devices),
+                    UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity),
+                    "a thief's statement anchored a pinned identity whose genesis is held"
+                );
+            }
+        }
+    }
+
+    /// A reader that holds a genesis a device the DID key certified wrote,
+    /// but not yet that device's certificate, cannot place the writer: the
+    /// genesis blocks, and the anchor never stands. Once the certificate
+    /// arrives, the identity reads as pinned.
+    #[test]
+    fn a_lagging_reader_blocks_on_a_certified_devices_genesis_until_its_certificate_arrives() {
+        use crate::succession::{RootPin, SuccessionFact};
+        let (did, statement, _, _) = legacy_identity_with_an_upgrade(0x90);
+        let did_key = did.verifying_key().to_bytes();
+        let device = [0x94; 32];
+        let held = [(device, SuccessionFact::genesis(&SigningKey::from_bytes(&[0x93; 32]), did_key))];
+        assert_eq!(
+            upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &held, &[]),
+            UpgradeAnchor::Unanchored(Unanchored::UnresolvedGenesis { writer: device })
+        );
+        assert_eq!(
+            upgrade_anchor(did_key, RootPin::Legacy, &[statement], &held, &[certificate(&did, device, 1)]),
+            UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity)
+        );
+    }
+
+    /// A device the DID key certified wrote the identity's genesis. The
+    /// owner later revokes it as lost, or a thief holding the DID key signs
+    /// a revocation of it dated before its certificate, or the DID key
+    /// certifies it again: in every order of the facts the identity still
+    /// reads as pinned, so a revocation cannot turn it legacy and let a
+    /// thief's statement anchor.
+    #[test]
+    fn no_revocation_or_later_certificate_uncounts_a_certified_devices_genesis() {
+        use crate::succession::{RootPin, SuccessionFact};
+        let (did, statement, _, _) = legacy_identity_with_an_upgrade(0x98);
+        let did_key = did.verifying_key().to_bytes();
+        let device = [0x9C; 32];
+        let held = [(device, SuccessionFact::genesis(&SigningKey::from_bytes(&[0x9B; 32]), did_key))];
+        let certified = certificate(&did, device, 10);
+        for later in [revocation(&did, device, 20), revocation(&did, device, 5), certificate(&did, device, 30)] {
+            for devices in every_order(vec![certified.clone(), later]) {
+                assert_eq!(
+                    upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &held, &devices),
+                    UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity),
+                    "a revocation or a later certificate un-counted the genesis"
+                );
+            }
+        }
+    }
+
+    /// The owner's genesis names rotation root A; a thief holding the DID
+    /// key certifies a device of its own, whose genesis names root B. In
+    /// either order neither pin is chosen: a statement anchoring to B, to A,
+    /// or under the DID key itself is refused by name.
+    #[test]
+    fn geneses_naming_two_rotation_roots_halt_the_anchor_in_either_order() {
+        use crate::succession::{RootPin, RotationAnchorStatement, SuccessionFact};
+        let did = SigningKey::from_bytes(&[0xA0; 32]);
+        let did_key = did.verifying_key().to_bytes();
+        let (owners_root, thiefs_root) = (SigningKey::from_bytes(&[0xA3; 32]), SigningKey::from_bytes(&[0xA4; 32]));
+        let thiefs_device = [0xA5; 32];
+        let devices = [certificate(&did, thiefs_device, 50)];
+        let owners = (did_key, SuccessionFact::genesis(&owners_root, did_key));
+        let thiefs = (thiefs_device, SuccessionFact::genesis(&thiefs_root, did_key));
+        let commitment = |seed: u8| RotationCommitment::of_key(&TaggedPublicKey::ed25519([seed; 32]), CommitmentHash::Sha256).unwrap();
+        for statement in [
+            RotationAnchorStatement::sign_v2(&did, owners_root.verifying_key().to_bytes(), commitment(0xA6)),
+            RotationAnchorStatement::sign_v2(&did, thiefs_root.verifying_key().to_bytes(), commitment(0xA7)),
+            RotationAnchorStatement::sign_v2(&did, did_key, commitment(0xA7)),
+        ] {
+            for successions in [[owners.clone(), thiefs.clone()], [thiefs.clone(), owners.clone()]] {
+                assert_eq!(
+                    upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], &successions, &devices),
+                    UpgradeAnchor::Unanchored(Unanchored::DisagreeingGenesis),
+                    "two geneses naming different rotation roots did not halt the anchor"
+                );
+            }
+        }
+    }
+
+    /// The certificate of the device that wrote the genesis is the oldest of
+    /// hundreds of device facts held, behind newer certificates and
+    /// revocations of other devices: every fact is read, so the genesis
+    /// still counts and the identity reads as pinned.
+    #[test]
+    fn an_old_certificate_behind_many_newer_facts_still_counts_its_genesis() {
+        use crate::succession::{RootPin, SuccessionFact};
+        let (did, statement, _, _) = legacy_identity_with_an_upgrade(0xB0);
+        let did_key = did.verifying_key().to_bytes();
+        let device = [0xB4; 32];
+        let held = [(device, SuccessionFact::genesis(&SigningKey::from_bytes(&[0xB3; 32]), did_key))];
+        let mut devices = vec![certificate(&did, device, 1)];
+        for at in 0..300u16 {
+            let mut other = [0xC0; 32];
+            other[..2].copy_from_slice(&at.to_be_bytes());
+            devices.push(certificate(&did, other, 1_000 + u64::from(at)));
+            devices.push(revocation(&did, other, 2_000 + u64::from(at)));
+        }
+        assert_eq!(
+            upgrade_anchor(did_key, RootPin::Legacy, &[statement], &held, &devices),
+            UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity),
+            "a certificate behind newer facts was not read"
+        );
+    }
+
+    /// A stranger's genesis naming the DID key, put before, between or after
+    /// the identity's own geneses, reads the same at every position: it
+    /// blocks, naming the stranger. A stranger's genesis naming another
+    /// identity changes nothing at any position.
+    #[test]
+    fn a_strangers_genesis_reads_the_same_at_every_position() {
+        use crate::succession::{RootPin, SuccessionFact};
+        let (did, statement, _, _) = legacy_identity_with_an_upgrade(0xD0);
+        let did_key = did.verifying_key().to_bytes();
+        let cold = SigningKey::from_bytes(&[0xD3; 32]);
+        let device = [0xD4; 32];
+        let devices = [certificate(&did, device, 1)];
+        let stranger = SigningKey::from_bytes(&[0xD5; 32]);
+        let stranger_key = stranger.verifying_key().to_bytes();
+        let base = vec![
+            (device, SuccessionFact::genesis(&cold, did_key)),
+            (did_key, SuccessionFact::genesis(&did, did_key)),
+            (did_key, SuccessionFact::genesis(&cold, [0xD6; 32])),
+        ];
+        let read = |successions: &[([u8; 32], SuccessionFact)]| {
+            upgrade_anchor(did_key, RootPin::Legacy, &[statement.clone()], successions, &devices)
+        };
+        assert_eq!(read(&base), UpgradeAnchor::Unanchored(Unanchored::PinnedIdentity));
+        let naming_the_did_key = (stranger_key, SuccessionFact::genesis(&stranger, did_key));
+        let naming_another = (stranger_key, SuccessionFact::genesis(&stranger, [0xD7; 32]));
+        for at in 0..=base.len() {
+            let mut with = base.clone();
+            with.insert(at, naming_the_did_key.clone());
+            assert_eq!(read(&with), UpgradeAnchor::Unanchored(Unanchored::UnresolvedGenesis { writer: stranger_key }), "position {at}");
+            let mut with = base.clone();
+            with.insert(at, naming_another.clone());
+            assert_eq!(read(&with), read(&base), "a genesis for another identity changed the reading at position {at}");
+        }
+    }
+
+    /// A device the DID key D certified, not D, writes a genesis naming D as
+    /// its operating root under the rotation root X, then presents a v2
+    /// statement and an upgrade X signs alone, never D. Read under the legacy
+    /// pin, unpinned or pinned to X, with the genesis held or not, nothing
+    /// anchors and the chain stays at generation 0: only a statement D signed
+    /// is read ([`upgrade_anchor`]'s `statement.verify(did_key)`), and only
+    /// such a statement makes a [`ChainAnchor`]. D's own statement committing
+    /// to X anchors, and X's upgrade applies (control).
+    #[test]
+    fn a_certified_devices_genesis_and_an_upgrade_its_root_alone_signs_anchor_nothing() {
+        use crate::succession::{RootPin, RotationAnchorStatement, SuccessionFact};
+        let d = SigningKey::from_bytes(&[0xE0; 32]);
+        let did_key = d.verifying_key().to_bytes();
+        let device = SigningKey::from_bytes(&[0xE1; 32]).verifying_key().to_bytes();
+        let x = SigningKey::from_bytes(&[0xE2; 32]);
+        let x_key = x.verifying_key().to_bytes();
+        let commitment = |key: [u8; 32]| RotationCommitment::of_key(&TaggedPublicKey::ed25519(key), CommitmentHash::Sha256).unwrap();
+        let devices = [certificate(&d, device, 1)];
+        let genesis = [(device, SuccessionFact::genesis(&x, did_key))];
+        let none: [([u8; 32], SuccessionFact); 0] = [];
+        let by_x = RotationAnchorStatement::sign_v2(&x, did_key, commitment(x_key));
+        assert!(!by_x.verify(did_key), "a statement X signed verifies under D");
+        let upgrade =
+            CryptoUpgradeFact::sign_ed25519(&x, 1, Timestamp::from(2_000), commitment([0xE3; 32]), None, vec![SignatureSuite::Ed25519], None)
+                .unwrap();
+        let generation = |read: &UpgradeAnchor| match read {
+            UpgradeAnchor::Anchored(anchor) => UpgradeHistory::fold(anchor, &[upgrade.clone()], &DefaultSuiteVerifier).generation(),
+            UpgradeAnchor::Unanchored(_) | UpgradeAnchor::Disputed(_) => 0,
+        };
+        for (pin, successions, expected) in [
+            (RootPin::Legacy, &genesis[..], Unanchored::PinnedIdentity),
+            (RootPin::Legacy, &none[..], Unanchored::NoStatement),
+            (RootPin::Unpinned, &genesis[..], Unanchored::Unpinned),
+            (RootPin::Unpinned, &none[..], Unanchored::Unpinned),
+            (RootPin::Pinned(x_key), &genesis[..], Unanchored::NotInPin),
+            (RootPin::Pinned(x_key), &none[..], Unanchored::NotInPin),
+        ] {
+            let read = upgrade_anchor(did_key, pin, &[by_x.clone()], successions, &devices);
+            assert_eq!(read, UpgradeAnchor::Unanchored(expected), "X's statement under {pin:?}, {} geneses held", successions.len());
+            assert_eq!(generation(&read), 0, "X's upgrade applied under {pin:?}");
+        }
+        let by_d = RotationAnchorStatement::sign_v2(&d, did_key, commitment(x_key));
+        let read = upgrade_anchor(did_key, RootPin::Legacy, &[by_d], &none, &devices);
+        assert!(matches!(read, UpgradeAnchor::Anchored(_)), "control: D's own statement anchors a legacy identity holding no genesis");
+        assert_eq!(generation(&read), 1, "control: X's upgrade applies under D's statement committing to X");
+    }
+
+    /// A v2 statement that names D as its genesis operating root and its
+    /// rotation root, as an honest statement from D does, but that another
+    /// key X signed, anchors nothing under the legacy pin: the anchor rests on
+    /// D's signature over the statement, not on the root the statement
+    /// claims. The statement's own verify refuses it at the signature, since
+    /// its claimed root is D's. The same statement D signs anchors, and X's
+    /// upgrade applies (control).
+    #[test]
+    fn a_statement_naming_the_did_keys_root_but_signed_by_another_key_anchors_nothing() {
+        use crate::succession::{RootPin, RotationAnchorStatement};
+        let d = SigningKey::from_bytes(&[0xF0; 32]);
+        let did_key = d.verifying_key().to_bytes();
+        let x = SigningKey::from_bytes(&[0xF1; 32]);
+        let x_key = x.verifying_key().to_bytes();
+        let commitment = |key: [u8; 32]| RotationCommitment::of_key(&TaggedPublicKey::ed25519(key), CommitmentHash::Sha256).unwrap();
+        let by_d = RotationAnchorStatement::sign_v2(&d, did_key, commitment(x_key));
+        let by_x = RotationAnchorStatement { signature: x.sign(&by_d.signed_bytes()).to_bytes(), ..by_d.clone() };
+        assert_eq!((by_x.genesis_operating_root, by_x.rotation_root), (did_key, did_key), "X's statement names D's root as D's does");
+        assert_eq!(by_x.signed_bytes(), by_d.signed_bytes(), "X's statement claims what D's does");
+        assert!(!by_x.verify(did_key), "a statement X signed verifies under D");
+        let upgrade =
+            CryptoUpgradeFact::sign_ed25519(&x, 1, Timestamp::from(2_000), commitment([0xF2; 32]), None, vec![SignatureSuite::Ed25519], None)
+                .unwrap();
+        let generation = |read: &UpgradeAnchor| match read {
+            UpgradeAnchor::Anchored(anchor) => UpgradeHistory::fold(anchor, &[upgrade.clone()], &DefaultSuiteVerifier).generation(),
+            UpgradeAnchor::Unanchored(_) | UpgradeAnchor::Disputed(_) => 0,
+        };
+        let read = upgrade_anchor(did_key, RootPin::Legacy, &[by_x], &[], &[]);
+        assert_eq!(read, UpgradeAnchor::Unanchored(Unanchored::NoStatement), "X's statement naming D's root");
+        assert_eq!(generation(&read), 0, "X's upgrade applied under X's statement naming D's root");
+        assert!(by_d.verify(did_key), "control: D's statement verifies under D");
+        let read = upgrade_anchor(did_key, RootPin::Legacy, &[by_d], &[], &[]);
+        assert!(matches!(read, UpgradeAnchor::Anchored(_)), "control: D's statement anchors");
+        assert_eq!(generation(&read), 1, "control: X's upgrade applies under D's statement committing to X");
     }
 
     #[test]

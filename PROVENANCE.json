@@ -1,8 +1,8 @@
 {
   "schema": "x0k.provenance/v1",
   "publication_uri": "x0k:publication/x0k-identity",
-  "corpus_rev": "ysmkouvwozqsktukxrxwsmpvxqvoqkql",
-  "corpus_commit": "3a6b328dc0fed0c958bec311ae27fb3e697fda8f",
+  "corpus_rev": "lltrwwsuzqkqkqmtvyyxowvtxzuotvrx",
+  "corpus_commit": "492b30a597ed245c13cc3091e2f02aabea884541",
   "path_map": {
     "decisions/architecture/substrate/identity-public-surface.md": "corpora/x0k/decisions/architecture/substrate/identity-public-surface.md",
     "implementation/identity/crypto-upgrade.md": "corpora/x0k/implementation/identity/crypto-upgrade.md",
@@ -71,8 +71,8 @@
   "proofs": {},
   "proofs_run": true,
   "prebuilt": {
-    "version": "0.1.0",
-    "tag": "v0.1.0",
+    "version": "0.2.1",
+    "tag": "v0.2.1",
     "targets": [
       "x86_64-unknown-linux-musl",
       "aarch64-unknown-linux-musl",

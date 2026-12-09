@@ -35,18 +35,24 @@
 //! # }
 //! ```
 
-use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit},
-    Aes256Gcm, Key,
-};
+#![allow(deprecated)] // aes-gcm 0.10 pins generic-array 0.14
+use aes_gcm::{aead::KeyInit, Aes256Gcm, Key};
+#[cfg(feature = "tokio-fs")]
+use aes_gcm::aead::{Aead, AeadCore};
+#[cfg(feature = "tokio-fs")]
 use anyhow::Result;
 use argon2::Argon2;
+#[cfg(feature = "tokio-fs")]
 use async_trait::async_trait;
+#[cfg(feature = "tokio-fs")]
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+#[cfg(feature = "tokio-fs")]
 use password_hash::{rand_core::OsRng as PwOsRng, SaltString};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+#[cfg(feature = "tokio-fs")]
 use tokio::fs;
+#[cfg(feature = "tokio-fs")]
 use tracing::debug;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -102,6 +108,7 @@ pub enum StorageError {
 impl StorageError {
     /// Name the file a [`StorageError::WrongSecret`] is about; other errors
     /// pass through unchanged.
+    #[cfg(feature = "tokio-fs")]
     fn naming(self, path: &std::path::Path) -> Self {
         match self {
             StorageError::WrongSecret { secret, .. } => StorageError::WrongSecret {
@@ -118,11 +125,13 @@ impl StorageError {
 /// bytes are zeroed when the write is done. A store directory the write has
 /// to create is made 0700, so the names of the items it holds are its
 /// owner's alone; a missing directory above it is created plainly.
+#[cfg(feature = "tokio-fs")]
 async fn write_item(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
     let bytes = zeroize::Zeroizing::new(bytes);
     tokio::task::spawn_blocking(move || write_item_blocking(&path, &bytes)).await?
 }
 
+#[cfg(feature = "tokio-fs")]
 fn write_item_blocking(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use anyhow::Context;
     use x0k_identity_types::record_file::{create_dir_durably, create_private_dir, replace_durably, OWNER_ONLY};
@@ -157,7 +166,7 @@ pub struct EncryptedData {
 ///
 /// - Memory is zeroed on drop
 /// - Implements secure cloning
-/// - Debug output does not expose the data
+/// - Debug prints the type and the length, never a byte of the data
 ///
 /// # Examples
 ///
@@ -168,9 +177,17 @@ pub struct EncryptedData {
 /// let bytes = password.as_bytes();
 /// // Memory is automatically zeroed when password goes out of scope
 /// ```
-#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SensitiveData {
     data: Vec<u8>,
+}
+
+impl std::fmt::Debug for SensitiveData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SensitiveData")
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SensitiveData {
@@ -239,6 +256,7 @@ impl SensitiveData {
 /// # Ok(())
 /// # }
 /// ```
+#[cfg(feature = "tokio-fs")]
 #[async_trait]
 pub trait SecureStorage: Send + Sync {
     /// Store sensitive data securely
@@ -286,7 +304,11 @@ pub trait SecureStorage: Send + Sync {
 }
 
 /// Configuration for secure storage implementations
-#[derive(Debug, Clone)]
+///
+/// Debug prints the variant and the storage path, never the password or the
+/// FIDO2 key.
+#[cfg(feature = "tokio-fs")]
+#[derive(Clone)]
 pub enum SecureStorageConfig {
     /// Software-based encryption with password protection
     Software {
@@ -311,7 +333,24 @@ pub enum SecureStorageConfig {
     Trusted { storage_path: PathBuf },
 }
 
+#[cfg(feature = "tokio-fs")]
+impl std::fmt::Debug for SecureStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (variant, storage_path) = match self {
+            SecureStorageConfig::Software { storage_path, .. } => ("Software", storage_path),
+            SecureStorageConfig::Platform { storage_path, .. } => ("Platform", storage_path),
+            #[cfg(feature = "fido2")]
+            SecureStorageConfig::Fido2 { storage_path, .. } => ("Fido2", storage_path),
+            SecureStorageConfig::Trusted { storage_path } => ("Trusted", storage_path),
+        };
+        f.debug_struct(variant)
+            .field("storage_path", storage_path)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Platform-specific storage configuration (for future extension)
+#[cfg(feature = "tokio-fs")]
 #[derive(Debug, Clone)]
 pub enum PlatformStorageConfig {
     /// iOS Keychain configuration
@@ -331,8 +370,10 @@ pub enum PlatformStorageConfig {
 }
 
 /// Factory for creating secure storage implementations
+#[cfg(feature = "tokio-fs")]
 pub struct SecureStorageFactory;
 
+#[cfg(feature = "tokio-fs")]
 impl SecureStorageFactory {
     /// Create a secure storage implementation based on configuration
     ///
@@ -388,6 +429,25 @@ impl SecureStorageFactory {
     }
 }
 
+/// Authentication method for secure storage
+#[cfg(feature = "tokio-fs")]
+enum StorageAuth {
+    /// Password-based authentication
+    Password(SensitiveData),
+}
+
+#[cfg(feature = "tokio-fs")]
+impl std::fmt::Debug for StorageAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageAuth::Password(password) => f
+                .debug_struct("Password")
+                .field("len", &password.as_bytes().len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Software-based secure storage using AES-GCM encryption
 ///
 /// This implementation provides secure storage using standard cryptographic
@@ -419,13 +479,7 @@ impl SecureStorageFactory {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
-/// Authentication method for secure storage
-enum StorageAuth {
-    /// Password-based authentication
-    Password(SensitiveData),
-}
-
+#[cfg(feature = "tokio-fs")]
 pub struct SoftwareSecureStorage {
     storage_path: PathBuf,
     auth: StorageAuth,
@@ -493,6 +547,7 @@ pub fn decrypt_with_password(
     Ok(plaintext)
 }
 
+#[cfg(feature = "tokio-fs")]
 impl SoftwareSecureStorage {
     /// Create a new software secure storage with a password
     pub fn new(storage_path: PathBuf, password: &str) -> Self {
@@ -553,6 +608,7 @@ impl SoftwareSecureStorage {
     }
 }
 
+#[cfg(feature = "tokio-fs")]
 #[async_trait]
 impl SecureStorage for SoftwareSecureStorage {
     async fn store_secure(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -734,16 +790,19 @@ impl SecureStorage for Fido2SecureStorage {
 /// It does NOT encrypt the data; security relies on filesystem permissions.
 /// Never use this for seed phrases.
 #[derive(Debug)]
+#[cfg(feature = "tokio-fs")]
 pub struct PlaintextSecureStorage {
     storage_path: PathBuf,
 }
 
+#[cfg(feature = "tokio-fs")]
 impl PlaintextSecureStorage {
     pub fn new(storage_path: PathBuf) -> Self {
         Self { storage_path }
     }
 }
 
+#[cfg(feature = "tokio-fs")]
 #[async_trait]
 impl SecureStorage for PlaintextSecureStorage {
     async fn store_secure(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -806,16 +865,14 @@ pub struct TrustMetadata {
     pub version: u32,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio-fs"))]
 mod tests {
     use super::*;
     use tempfile::TempDir;
 
     /// A wrong password names the file it failed on and says what the failure
-    /// means. Before this it surfaced as "Decryption failed: aead::Error",
-    /// which reads like corruption and names nothing (operator, 2026-09-25,
-    /// failing an enrollment against a copy written under another device's
-    /// password).
+    /// means, so a copy written under another device's password does not read
+    /// like corruption.
     #[tokio::test]
     async fn a_wrong_password_names_the_file_and_says_it_is_intact() {
         let dir = TempDir::new().expect("tempdir");
@@ -1005,5 +1062,104 @@ mod tests {
             let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
             assert_eq!(names.len(), 1, "only the item, in {}: {names:?}", dir.display());
         }
+    }
+
+    /// Every rendering of `secret` a Debug impl could leak, whole or in part:
+    /// the raw text, upper and lower hex, base64, and the decimal byte list a
+    /// derived `Debug` prints for a `Vec<u8>` (compact or `{:#?}`), over the
+    /// whole secret and every four-byte window of it.
+    fn leaked_renderings(rendered: &str, secret: &[u8]) -> Vec<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let unspaced: String = rendered.chars().filter(|c| !c.is_whitespace()).collect();
+        let decimal = |bytes: &[u8]| bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+        let mut text_probes = vec![
+            String::from_utf8_lossy(secret).into_owned(),
+            hex::encode(secret),
+            hex::encode_upper(secret),
+            STANDARD.encode(secret),
+        ];
+        let mut decimal_probes = vec![decimal(secret)];
+        for window in secret.windows(4) {
+            text_probes.push(String::from_utf8_lossy(window).into_owned());
+            text_probes.push(hex::encode(window));
+            text_probes.push(hex::encode_upper(window));
+            decimal_probes.push(decimal(window));
+        }
+        let text_leaks = text_probes.into_iter().filter(|probe| rendered.contains(probe.as_str()));
+        let decimal_leaks = decimal_probes.into_iter().filter(|probe| unspaced.contains(probe.as_str()));
+        text_leaks.chain(decimal_leaks).collect()
+    }
+
+    const DEBUG_SECRET: &[u8] = b"Kestrel-91!zq7-not-for-logs";
+
+    /// `SensitiveData`'s Debug names the type and the length and no byte of
+    /// the secret, in any encoding.
+    #[test]
+    fn sensitive_data_debug_prints_no_secret_byte() {
+        let rendered = format!("{:?}", SensitiveData::from_slice(DEBUG_SECRET));
+        let leaks = leaked_renderings(&rendered, DEBUG_SECRET);
+        assert!(leaks.is_empty(), "Debug leaked {leaks:?} in {rendered}");
+        assert!(rendered.contains("SensitiveData"), "{rendered}");
+        assert!(rendered.contains(&DEBUG_SECRET.len().to_string()), "{rendered}");
+        let pretty = format!("{:#?}", SensitiveData::from_slice(DEBUG_SECRET));
+        let leaks = leaked_renderings(&pretty, DEBUG_SECRET);
+        assert!(leaks.is_empty(), "alternate Debug leaked {leaks:?} in {pretty}");
+    }
+
+    /// `StorageAuth`'s Debug names each variant and the secret's length and no
+    /// byte of the storage password, in any encoding.
+    #[cfg(feature = "tokio-fs")]
+    #[test]
+    fn storage_auth_debug_prints_no_secret_byte() {
+        let variants = [StorageAuth::Password(SensitiveData::from_slice(DEBUG_SECRET))];
+        for auth in &variants {
+            let name = match auth {
+                StorageAuth::Password(_) => "Password",
+            };
+            for rendered in [format!("{auth:?}"), format!("{auth:#?}")] {
+                let leaks = leaked_renderings(&rendered, DEBUG_SECRET);
+                assert!(leaks.is_empty(), "Debug leaked {leaks:?} in {rendered}");
+                assert!(rendered.contains(name), "{rendered}");
+                assert!(rendered.contains(&DEBUG_SECRET.len().to_string()), "{rendered}");
+            }
+        }
+    }
+
+    /// The FIDO2 key the probe configuration carries: 32 bytes, no four of
+    /// them in a row spelling anything a config's Debug prints on its own.
+    #[cfg(feature = "fido2")]
+    const DEBUG_FIDO2_KEY: [u8; 32] = *b"Osprey-4!qz8-hmac-key-never-log!";
+
+    /// `SecureStorageConfig`'s Debug names the variant and the storage path
+    /// and no byte of the storage password or the FIDO2 key, in any encoding.
+    #[test]
+    fn secure_storage_config_debug_prints_no_secret_byte() {
+        let path = PathBuf::from("/x0k-debug-probe/storage");
+        let password = String::from_utf8(DEBUG_SECRET.to_vec()).expect("the probe secret is UTF-8");
+        #[allow(unused_mut)]
+        let mut configs = vec![
+            (SecureStorageConfig::Software { storage_path: path.clone(), password }, "Software"),
+            (SecureStorageConfig::Trusted { storage_path: path.clone() }, "Trusted"),
+        ];
+        #[cfg(feature = "fido2")]
+        configs.push((SecureStorageConfig::Fido2 { storage_path: path.clone(), fido2_key: DEBUG_FIDO2_KEY }, "Fido2"));
+        #[allow(unused_mut)]
+        let mut secrets: Vec<&[u8]> = vec![DEBUG_SECRET];
+        #[cfg(feature = "fido2")]
+        secrets.push(&DEBUG_FIDO2_KEY);
+        let mut leaked = Vec::new();
+        for (config, name) in &configs {
+            for rendered in [format!("{config:?}"), format!("{config:#?}")] {
+                for secret in &secrets {
+                    let leaks = leaked_renderings(&rendered, secret);
+                    if !leaks.is_empty() {
+                        leaked.push(format!("{name} leaked {leaks:?} in {rendered}"));
+                    }
+                }
+                assert!(rendered.contains(name), "{rendered}");
+                assert!(rendered.contains("/x0k-debug-probe/storage"), "{rendered}");
+            }
+        }
+        assert!(leaked.is_empty(), "{leaked:#?}");
     }
 }

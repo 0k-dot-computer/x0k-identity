@@ -1,6 +1,9 @@
 //! A software approval credential standing in for the USB key: this crate's
 //! tests, and a test elsewhere that needs a real assertion with no hardware,
 //! through the `test-utils` feature. Nothing a release build ships.
+//!
+//! A verifier must never treat a soft assertion as a hardware touch. This
+//! crate does not decide that; the tier and attestation rules do.
 
 use std::cell::{Cell, RefCell};
 

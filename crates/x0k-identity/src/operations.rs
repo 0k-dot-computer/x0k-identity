@@ -113,8 +113,8 @@ pub async fn load_iroh_secret_key(
 /// The key lineage `stored_data` records.
 ///
 /// An `identity.json` with no `root_scheme` is a legacy identity — that is
-/// the no-migration guarantee of `x0k:architecture/identity`'s 2026-09-22
-/// amendment, and it lives in `RootScheme::from_stored`. An *unrecognized*
+/// the no-migration guarantee of x0k's succession model
+/// (`x0k:architecture/identity`), and it lives in `RootScheme::from_stored`. An *unrecognized*
 /// scheme is refused rather than guessed at: a store written by a newer build
 /// is a store this one must not silently reinterpret.
 pub fn lineage_of(stored_data: &StoredIdentityData) -> Result<KeyLineage, StorageError> {
@@ -144,8 +144,8 @@ pub fn lineage_of(stored_data: &StoredIdentityData) -> Result<KeyLineage, Storag
 /// rather than the operating root.
 ///
 /// The single place that question is asked, so "absent means the device key is
-/// the operating root" is written once. Every `identity.json` on disk when the
-/// device-key split landed answers `false` here, which is the no-migration
+/// the operating root" is written once. Every `identity.json` written before
+/// the device-key split answers `false` here, which is the no-migration
 /// guarantee for the second time.
 pub fn is_device_credential_store(stored_data: &StoredIdentityData) -> bool {
     stored_data.device_public_key.is_some()
@@ -228,8 +228,8 @@ pub fn reconstruct_identity_from_device_credential(
 /// signing key. The seed phrase cannot be recovered from this path (one-way HKDF).
 ///
 /// The key on disk here is the operating root, not the seed's key — under the
-/// 2026-09-22 amendment trusted-device unlock persists the operating root by
-/// rule, which in shape it already did. So the lineage comes from
+/// succession model trusted-device unlock persists the operating root by
+/// rule. So the lineage comes from
 /// `identity.json` beside it rather than from anything about these bytes.
 pub fn reconstruct_identity_from_session_keys(
     stored_data: StoredIdentityData,
@@ -270,7 +270,7 @@ pub fn reconstruct_identity_from_session_keys(
 ///
 /// The seed reaches the operating root by the scheme `identity.json` records,
 /// and the result is checked against the public key recorded beside it. That
-/// check is the one that makes the amendment's no-migration promise
+/// check is the one that makes the succession model's no-migration promise
 /// verifiable rather than asserted: a legacy identity read under the wrong
 /// scheme would otherwise come back with a different DID, silently, and every
 /// signature it made would stop verifying with nothing to point at.

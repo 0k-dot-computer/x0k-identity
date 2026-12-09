@@ -6,6 +6,7 @@
 //! By default this crate carries zero Willow, sync, daemon, or async runtime
 //! dependencies and compiles cleanly to `wasm32-unknown-unknown`.
 
+#![cfg_attr(test, allow(clippy::cloned_ref_to_slice_refs))]
 pub mod crypto;
 pub mod crypto_upgrade;
 #[cfg(feature = "credentials")]

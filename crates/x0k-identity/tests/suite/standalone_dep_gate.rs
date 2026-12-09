@@ -84,7 +84,7 @@ fn standalone_identity_bundle_has_zero_private_or_willow_dependencies() {
     }
 }
 
-/// Non-vacuity probe (`principle:check-can-fail`): verifies the gate detector
+/// Non-vacuity probe: verifies the gate detector
 /// actually flags private/Willow crates when workspace `x0k-integration` is on.
 #[cfg(feature = "x0k-integration")]
 #[test]
@@ -95,4 +95,22 @@ fn gate_catches_workspace_integration_dependencies() {
         !forbidden.is_empty(),
         "expected gate to detect private/willow deps when x0k-integration is enabled",
     );
+}
+
+#[test]
+fn pure_identity_and_crypto_without_tokio_fs_pull_no_tokio_or_mio() {
+    for pkg in ["x0k-user-credential", "x0k-identity-types", "x0k-crypto", "x0k-identity"] {
+        let tree = cargo_tree(pkg, &["--no-default-features", "--target", "wasm32-unknown-unknown"]);
+        for line in tree.lines() {
+            let trimmed = line.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─')
+            });
+            if let Some(name) = trimmed.split_whitespace().next() {
+                assert!(
+                    name != "tokio" && name != "mio",
+                    "`{pkg}` with `--no-default-features` must stay wasm32-clean (no tokio/mio), found `{name}`",
+                );
+            }
+        }
+    }
 }

@@ -140,12 +140,12 @@ fn a_platform_key_answers_with_a_raw_p256_signature() {
     verify_root_act(&key.credential(platform_kind()), &challenge, &raw(&key, &challenge.encode())).unwrap();
 }
 
-/// A platform-bound credential names its device and may approve another
-/// node's act: its signature over a challenge naming another acting node
-/// verifies here. Which device carried the answer is the acting node's
-/// check, not this crate's.
+/// A platform-bound credential's signature over a challenge naming another
+/// acting node verifies here like any signature. Whether its answer approves
+/// an act is each verifier's check, which refuses it for every root act and
+/// protected act (`verify_approval`), not this pure one.
 #[test]
-fn a_platform_key_approves_another_nodes_act() {
+fn a_platform_keys_signature_verifies_over_another_nodes_challenge() {
     let key = TestKey::p256(3);
     let credential = key.credential(platform_kind());
     let elsewhere = RootActChallenge { acting_node: SERVER, ..device_certificate(b"alice-phone-certificate", ALICE) };
@@ -348,7 +348,7 @@ fn an_approval_credential_assertion_by_the_same_key_is_no_root_act() {
 /// The SSHSIG signed data (OpenSSH PROTOCOL.sshsig) over `message`.
 fn sshsig_signed_data(namespace: &str, message: &[u8]) -> Vec<u8> {
     let digest = Sha512::digest(message);
-    let fields: [&[u8]; 4] = [namespace.as_bytes(), b"", b"sha512", digest.as_slice()];
+    let fields: [&[u8]; 4] = [namespace.as_bytes(), b"", b"sha512", &digest];
     let mut data = b"SSHSIG".to_vec();
     for field in fields {
         data.extend_from_slice(&(field.len() as u32).to_be_bytes());
@@ -757,6 +757,48 @@ fn a_presence_only_answer_to_an_act_that_needs_user_verification_is_refused() {
     let presence_hash: [u8; 32] = Sha256::digest(presence.challenge([0x33; 32]).expect("a root act").encode()).into();
     let touched = Answer::Credential { request_id: [0x33; 32], credential: credential.credential_ref(), assertion: webauthn(&key, RP_ID, FLAG_UP, client_data("webauthn.get", &presence_hash)) };
     assert!(verify_approval(&presence, &touched, &keys, None, NOW).is_ok(), "a touch answers an act that needs only presence");
+}
+
+/// A raw platform key answers everyday acts only: its answer to a device
+/// certificate, a capability grant, a credential registration or a protected
+/// act is no approval, where a passkey showing user presence and
+/// verification approves each, and a password-wrapped key answers as it
+/// always has. The platform key is named before the tier is read, so a
+/// registration says what to register too.
+#[test]
+fn a_raw_platform_key_answers_no_root_act_and_no_protected_act() {
+    let (platform, passkey, wrapped) = (TestKey::p256(5), TestKey::p256(6), TestKey::ed25519(9));
+    let (platform, passkey, wrapped) = (
+        (platform.credential(platform_kind()), platform),
+        (passkey.credential(webauthn_kind()), passkey),
+        (wrapped.credential(CredentialKind::PasswordWrapped), wrapped),
+    );
+    let keys = Registered(vec![platform.0.clone(), passkey.0.clone(), wrapped.0.clone()]);
+    let root = |kind| Act::new(b"alice-act".to_vec(), kind, ALICE, LAPTOP, Needs::Presence, NOW + 60_000);
+    let dispatch = ProtectedActChallenge { kind: ProtectedActKind::CellDispatch, act: [0x5a; 32], door: "arca/cells".into(), acting_node: LAPTOP };
+    let encoded = |act: &Act| act.challenge([0x33; 32]).map_or_else(|| dispatch.encode(), |challenge| challenge.encode());
+    for (act, platform_refused, case) in [
+        (root(RootActKind::DeviceCertificate), NotApproved::PlatformKeyAnswersEverydayOnly, "a device certificate"),
+        (root(RootActKind::CapabilityGrant), NotApproved::PlatformKeyAnswersEverydayOnly, "a capability grant"),
+        (root(RootActKind::CredentialRegistration), NotApproved::PlatformKeyAnswersEverydayOnly, "a credential registration"),
+        (Act::protected(dispatch.clone(), Needs::Presence, NOW + 60_000), NotApproved::PlatformKeyAnswersEverydayOnly, "a protected act"),
+    ] {
+        let signed = encoded(&act);
+        let answer = |(credential, _): &(UserCredential, TestKey), assertion| {
+            Answer::Credential { request_id: [0x33; 32], credential: credential.credential_ref(), assertion }
+        };
+        let by_platform = answer(&platform, raw(&platform.1, &signed));
+        assert_eq!(verify_approval(&act, &by_platform, &keys, None, NOW), Err(platform_refused), "{case}: a raw platform key");
+        let hash: [u8; 32] = Sha256::digest(&signed).into();
+        let by_passkey = answer(&passkey, webauthn(&passkey.1, RP_ID, FLAG_UP | FLAG_UV, client_data("webauthn.get", &hash)));
+        assert!(matches!(verify_approval(&act, &by_passkey, &keys, None, NOW), Ok(Approved::Credential { .. })),
+            "{case}: a passkey showing user presence and verification");
+        let by_wrapped = answer(&wrapped, raw(&wrapped.1, &signed));
+        assert!(matches!(verify_approval(&act, &by_wrapped, &keys, None, NOW), Ok(Approved::Credential { .. })),
+            "{case}: a password-wrapped key, as before");
+    }
+    let said = NotApproved::PlatformKeyAnswersEverydayOnly.to_string();
+    assert!(said.contains("platform key (Touch ID / Windows Hello)") && said.contains("register a passkey or a security key"), "{said}");
 }
 
 #[test]

@@ -43,16 +43,17 @@
 //! # }
 //! ```
 //!
-//! ## TODO FIDO authentication support for biometric unlock and hardware attestation
-//!
 //! ## Implementation Notes
 //! - Ed25519 signatures provide cryptographic foundation for all identity operations
-//! - DIDs reveal no information about underlying cryptographic keys
+//! - A `did:key` DID encodes the identity's Ed25519 public key
 //! - Password-protected storage encryption with configurable secure storage backends
 //! - Integration points with trust mesh for device pairing and contact management
 
+#[cfg(feature = "tokio-fs")]
 pub mod approval_seal;
+#[cfg(feature = "tokio-fs")]
 pub mod device_secret;
+#[cfg(feature = "tokio-fs")]
 pub mod operations;
 #[cfg(feature = "x0k-integration")]
 pub mod root_key_succession;
@@ -60,9 +61,14 @@ pub mod root_key_succession;
 pub use x0k_crypto;
 pub use x0k_identity_types;
 pub use x0k_user_credential;
+#[cfg(feature = "tokio-fs")]
 pub mod storage;
 
+#[cfg(feature = "tokio-fs")]
 pub use storage::{trust_term_ended, IdentityStorage, StoredIdentityData};
+
+#[cfg(feature = "tokio-fs")]
+mod native_identity {
 
 use anyhow::Result;
 use iroh_base::SecretKey;
@@ -98,10 +104,10 @@ pub struct IdentityConfig {
 ///
 /// ## The DID and the device key are two different things
 ///
-/// Until 2026-09-22 they were one field. The key the seed derived *was* the
-/// DID, *was* what signed, and *was* what pairing copied onto every new
-/// device — so "whose identity is this" and "which machine is writing" had one
-/// answer and no way to tell them apart. `trust-mesh-and-membership` §4 bounds
+/// With one field, the key the seed derived would be the DID, what signed,
+/// and what pairing copied onto every new device — so "whose identity is
+/// this" and "which machine is writing" would have one answer and no way to
+/// tell them apart. `trust-mesh-and-membership` §4 bounds
 /// the blast radius of a device compromise to that device, and a single
 /// conflated key cannot express that bound at all.
 ///
@@ -112,7 +118,7 @@ pub struct IdentityConfig {
 /// - [`Self::device_key`] is **this machine** — what signs here, and what a
 ///   `DeviceCertificate` names.
 ///
-/// On every device alive when this landed the two are the same key, and that
+/// On a device that predates the device-key split the two are the same key, and that
 /// is a *state* rather than a coincidence: [`Self::operating_root`] is `Some`,
 /// the certificate is `None`, and `DeviceRegistry::status` answers
 /// `DeviceStatus::Owner` with no fact owed. That is the migration rule
@@ -132,7 +138,7 @@ pub struct Identity {
     /// The **operating root** — the key this DID currently names — when this
     /// device is one that holds it.
     ///
-    /// Since `x0k:architecture/identity`'s 2026-09-22 amendment this is
+    /// Under x0k's succession model (`x0k:architecture/identity`) this is
     /// deliberately not "the key from the seed": it is the key one step below
     /// the cold rotation root, and the parent of every device key, class key
     /// and corpus root beneath it. For a legacy identity the two coincide,
@@ -276,7 +282,7 @@ impl Identity {
         );
 
         // Save to storage
-        let storage = storage::IdentityStorage::new(&config.storage_path).await?;
+        let storage = crate::storage::IdentityStorage::new(&config.storage_path).await?;
         storage.save_identity(&identity, &seed_phrase).await?;
 
         debug!(
@@ -321,7 +327,7 @@ impl Identity {
         );
 
         // Save to storage
-        let storage = storage::IdentityStorage::new(&config.storage_path).await?;
+        let storage = crate::storage::IdentityStorage::new(&config.storage_path).await?;
         storage.save_identity(&identity, seed_phrase).await?;
 
         debug!("Recovered identity with DID: {}", did);
@@ -430,9 +436,10 @@ impl Identity {
     /// 4. Its signature verifies.
     ///
     /// The class is *in* the certificate and therefore the admitting device's
-    /// to assign — `device-pairing`'s 2026-08-22 rule that class decides
+    /// to assign — `device-pairing`'s rule that class decides
     /// grants, enforced by there being nowhere for a joining device to put a
     /// class of its own.
+    #[allow(clippy::too_many_arguments)]
     pub async fn adopt_device_credential(
         config: IdentityConfig,
         did: Did,
@@ -456,7 +463,7 @@ impl Identity {
         );
 
         let storage =
-            storage::IdentityStorage::new_with_password(&config.storage_path, password).await?;
+            crate::storage::IdentityStorage::new_with_password(&config.storage_path, password).await?;
         storage.save_device_credential(&identity).await?;
 
         info!(
@@ -471,7 +478,7 @@ impl Identity {
 
     /// Check if an identity exists in storage
     pub async fn exists(config: IdentityConfig) -> Result<bool> {
-        let storage = storage::IdentityStorage::new(&config.storage_path)
+        let storage = crate::storage::IdentityStorage::new(&config.storage_path)
             .await
             .map_err(|e| anyhow::anyhow!("Storage error: {}", e))?;
         Ok(storage.identity_exists().await)
@@ -479,7 +486,7 @@ impl Identity {
 
     /// Load an existing identity from storage
     pub async fn load(config: IdentityConfig) -> Result<Option<Self>> {
-        let storage = storage::IdentityStorage::new(&config.storage_path)
+        let storage = crate::storage::IdentityStorage::new(&config.storage_path)
             .await
             .map_err(|e| anyhow::anyhow!("Storage error: {}", e))?;
         storage
@@ -501,10 +508,10 @@ impl Identity {
     ///
     /// Distinct from [`Self::load`] in two ways that matter to a daemon: it
     /// never decrypts the seed phrase (so the rotation root stays cold, per
-    /// `x0k:architecture/identity`'s 2026-09-22 amendment), and it never
+    /// `x0k:architecture/identity`), and it never
     /// creates anything.
     pub async fn load_trusted(config: IdentityConfig) -> Result<Option<Self>> {
-        let storage = storage::IdentityStorage::new(&config.storage_path)
+        let storage = crate::storage::IdentityStorage::new(&config.storage_path)
             .await
             .map_err(|e| anyhow::anyhow!("Storage error: {}", e))?;
         storage
@@ -692,12 +699,10 @@ impl Identity {
 
     /// This identity's **operating root** — the key its DID currently names,
     /// and the parent every device key, class key and corpus root derives
-    /// from (`x0k:architecture/identity`, 2026-09-22) — when this device holds
-    /// it.
+    /// from (`x0k:architecture/identity`) — when this device holds it.
     ///
-    /// For every identity that exists today — legacy scheme, epoch 0 — this is
-    /// the key the seed phrase has always produced, which is why nothing built
-    /// on it needs a migration.
+    /// For a legacy identity at epoch 0 this is the key the seed phrase has
+    /// always produced, which is why nothing built on it needs a migration.
     ///
     /// `None` on a device admitted under the device-key flow. Three jobs
     /// belong to this key and to no other — certifying a device, deriving a
@@ -724,17 +729,15 @@ impl Identity {
     /// The root keypair of `corpus_id`, derived from this identity's
     /// **operating root**.
     ///
-    /// This is the answer to the question that kept the corpus flip waiting:
-    /// a daemon needs a corpus root to frame what it writes, and until the
-    /// operating root landed there was nothing on a node it could honestly
-    /// derive one from. `self.keys` *is* the operating root
-    /// (`x0k:architecture/identity`, 2026-09-22), and for every identity that
-    /// exists today — all of them legacy, at epoch 0 — it is the same key the
-    /// seed has always produced. So this works unchanged for the operator's
-    /// identity, with no migration and nothing asked of them.
+    /// A daemon needs a corpus root to frame what it writes, and the operating
+    /// root is what a node can honestly derive one from. `self.keys` *is* the
+    /// operating root (`x0k:architecture/identity`), and for a legacy identity
+    /// at epoch 0 it is the same key the seed has always produced. So this
+    /// works unchanged for a legacy identity, with no migration and nothing
+    /// asked of its owner.
     ///
     /// It is deliberately *not* reachable from a device key. A device-derived
-    /// corpus root names a different namespace per device, so the operator's
+    /// corpus root names a different namespace per device, so one owner's
     /// two machines would hold two corpora that never converge; the derivation
     /// exists to stop exactly that. Device keys live one level below this one
     /// and derive nothing — which since the device-key split is enforced by
@@ -764,7 +767,7 @@ impl Identity {
             password: "dummy".to_string(), // Not used for reading encrypted data
         };
 
-        let storage = storage::IdentityStorage::new_with_config(secure_config).await?;
+        let storage = crate::storage::IdentityStorage::new_with_config(secure_config).await?;
 
         match storage.get_encrypted_seed_phrase().await {
             Ok(Some(encrypted_data)) => Ok(encrypted_data),
@@ -788,7 +791,7 @@ impl Identity {
             password: password.to_string(),
         };
 
-        let storage = storage::IdentityStorage::new_with_config(secure_config).await?;
+        let storage = crate::storage::IdentityStorage::new_with_config(secure_config).await?;
 
         // Load and decrypt the seed phrase
         let seed_phrase = storage
@@ -801,3 +804,8 @@ impl Identity {
         Ok(SensitiveData::new(phrase_bytes))
     }
 }
+
+}
+
+#[cfg(feature = "tokio-fs")]
+pub use native_identity::{Identity, IdentityConfig};

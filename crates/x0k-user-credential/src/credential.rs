@@ -139,8 +139,9 @@ pub enum CredentialKind {
     Webauthn { rp_id: String, credential_id: Vec<u8>, origins: Vec<String> },
     /// A key kept on one device, in secure hardware or software, named by
     /// that device's Ed25519 key. A platform credential's device_key is the
-    /// device's node key. Its answer is accepted only when that device
-    /// carries it; no assertion proves where the key lives.
+    /// device's node key. No assertion proves where the key lives, nor
+    /// that the person was present or verified, so it answers everyday acts
+    /// only: no root act or protected act takes it.
     PlatformBound { device_key: [u8; 32] },
     /// An Ed25519 key wrapped under a key derived from a password.
     PasswordWrapped,
@@ -167,7 +168,9 @@ impl CredentialKind {
     /// FIDO2 security key's or a WebAuthn passkey's, whose authenticator
     /// data carries the user-presence flag the check requires. A
     /// platform-bound key and a password-wrapped key sign with no flag a
-    /// verifier reads; they may certify, never as presence.
+    /// verifier reads, so neither proves presence; a password-wrapped key
+    /// may still certify a device one act at a time, and a platform-bound
+    /// key answers everyday acts only.
     pub fn shows_presence(&self) -> bool {
         matches!(self, Self::Webauthn { .. })
     }

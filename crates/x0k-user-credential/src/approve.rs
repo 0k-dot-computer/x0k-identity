@@ -72,7 +72,7 @@ impl Act {
     pub fn challenge(&self, request_id: [u8; 32]) -> Option<RootActChallenge> {
         match &self.asked {
             Asked::Root { payload, kind, genesis_did, acting_node } => {
-                Some(RootActChallenge::new(payload, request_id, *kind, genesis_did.clone(), *acting_node))
+                Some(RootActChallenge::new(payload, request_id, *kind, *genesis_did, *acting_node))
             }
             Asked::Protected(_) => None,
         }
@@ -179,6 +179,8 @@ pub enum NotApproved {
     Refused(Refusal),
     #[error("the act needs the user verified, and the answer verified only their presence")]
     BelowTier,
+    #[error("this device's platform key (Touch ID / Windows Hello) answers everyday acts only; register a passkey or a security key for this act")]
+    PlatformKeyAnswersEverydayOnly,
     #[error("the answer is the operating root's, and this verifier holds no operating root to check it against")]
     NoOperatingRoot,
     #[error("the operating root's signature does not verify over this act's payload")]
@@ -211,9 +213,10 @@ pub fn verify_approval(
                 Asked::Protected(challenge) => verify_protected_act(&root, challenge, assertion),
             }
             .map_err(NotApproved::Refused)?;
-            let verified = flags.user_verified.unwrap_or_else(|| {
-                matches!(root.kind(), CredentialKind::PlatformBound { .. } | CredentialKind::PasswordWrapped)
-            });
+            if matches!(root.kind(), CredentialKind::PlatformBound { .. }) {
+                return Err(NotApproved::PlatformKeyAnswersEverydayOnly);
+            }
+            let verified = flags.user_verified.unwrap_or_else(|| matches!(root.kind(), CredentialKind::PasswordWrapped));
             if act.needs == Needs::UserVerification && !verified {
                 return Err(NotApproved::BelowTier);
             }

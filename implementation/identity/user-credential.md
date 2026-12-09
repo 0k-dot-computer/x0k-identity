@@ -206,9 +206,11 @@ mod tests {
   the relying party `x0k.approval`.
 - A **platform-bound** credential is a key kept on one device: in its
   Secure Enclave or TPM, or a plain software key. Its registration names
-  that device by the device's Ed25519 key. It may approve any node's act,
-  but its answer is accepted only when its own device carries it. Alice's
-  Secure Enclave key is one.
+  that device by the device's Ed25519 key. Its signature carries no flag
+  a verifier reads, so it answers everyday acts only: no root act and no
+  protected act takes it, which take a passkey whose assertion shows user
+  presence and verification, or a security key. Alice's Secure Enclave key
+  is one.
 - A **password-wrapped** credential is an Ed25519 key wrapped under a key
   derived from a password.
 
@@ -400,8 +402,9 @@ pub enum CredentialKind {
     Webauthn { rp_id: String, credential_id: Vec<u8>, origins: Vec<String> },
     /// A key kept on one device, in secure hardware or software, named by
     /// that device's Ed25519 key. A platform credential's device_key is the
-    /// device's node key. Its answer is accepted only when that device
-    /// carries it; no assertion proves where the key lives.
+    /// device's node key. No assertion proves where the key lives, nor
+    /// that the person was present or verified, so it answers everyday acts
+    /// only: no root act or protected act takes it.
     PlatformBound { device_key: [u8; 32] },
     /// An Ed25519 key wrapped under a key derived from a password.
     PasswordWrapped,
@@ -428,7 +431,9 @@ impl CredentialKind {
     /// FIDO2 security key's or a WebAuthn passkey's, whose authenticator
     /// data carries the user-presence flag the check requires. A
     /// platform-bound key and a password-wrapped key sign with no flag a
-    /// verifier reads; they may certify, never as presence.
+    /// verifier reads, so neither proves presence; a password-wrapped key
+    /// may still certify a device one act at a time, and a platform-bound
+    /// key answers everyday acts only.
     pub fn shows_presence(&self) -> bool {
         matches!(self, Self::Webauthn { .. })
     }
@@ -1249,19 +1254,26 @@ assertion over any other challenge therefore fails. In the WebAuthn format
 the client data names the wrong challenge; in every other format the
 signature is over other bytes.
 
-A platform-bound credential may approve any node's act: the Mac's Touch ID
-key answers a card arca filed. Its answer is accepted only when its own
-device carries it, so a copied key file cannot answer from elsewhere. That
-is a check of the protocol, not of hardware: the key may sit in a Secure
-Enclave or a TPM, or be a plain software key on that device
-(`architecture:identity` §5), and no assertion proves which. An assertion
-does not say who carried it, so the check is not here. It has one home, the
-acting node's acceptance of an answer, which knows the device whose signed
-envelope delivered it (`implementation:approver/credential-answer`).
+A platform-bound credential's signature verifies here like any other, but
+no verifier of a root act or a protected act takes it: the key may sit in
+a Secure Enclave or a TPM, or be a plain software key on that device
+(`architecture:identity` §5), and no assertion proves which, nor that the
+person was present or verified. Those refusals live in each verifier that
+judges an act (`verify_approval` below,
+`implementation:approver/credential-answer`,
+`implementation:identity/key-history-credentials`), not in this pure
+signature check.
 
 <a name="chunk-verify-root-act"></a><sub>[`src/lib.rs`](../../crates/x0k-user-credential/src/lib.rs) · `#verify-root-act`</sub>
 
 ```rust {#verify-root-act}
+/// Checks the assertion only; it does not judge the credential's tier: use
+/// [`verify_approval`](crate::verify_approval) on an
+/// [`Approve::approve`](crate::Approve::approve) answer for an act's tier,
+/// and `x0k_identity_types::credential_fact::user_verified_for` for the key
+/// history's. A platform-bound credential's valid answer is `Ok` here, and
+/// `verify_approval` refuses it.
+///
 /// Whether `assertion` is `credential`'s answer to `challenge`, and what its
 /// flags said.
 pub fn verify_root_act(
@@ -1873,9 +1885,8 @@ because the acting node issues on its answer:
   that revokes a device also writes the credential revocations of its
   platform credentials, so the key history sees them as revocations. That
   is an obligation on the slice that writes device revocations. Until then
-  a revoked device's platform key stays a root key here, but its answer
-  counts only when its own device carries it, and an approver drops an
-  envelope from a device the owner revoked
+  a revoked device's platform key stays a root key here, but it answers no
+  root act or protected act anywhere
   (`implementation:approver/credential-answer`).
 - `Unknown` when it holds no authorized registration under that ref, a
   waiting one included. The operating root is no user credential, so it is
@@ -2012,10 +2023,14 @@ always has (`implementation:approver/credential-answer`), so its answer
 binds no request id and carries none: a verifier keeps a root answer from
 counting twice by the payload's own nonce or time, keyed on the payload's
 hash, until no device holds the root. A format that carries no flags (a raw P-256 or Ed25519
-signature) answers at the tier its kind gives: a platform key's use asks
-for the person's biometric or passcode, and a password-wrapped key's for
-the password, so both verify the user. Whether the acting node really asked
-stays the caller's question, as for every root act.
+signature) answers at the tier its kind gives: a password-wrapped key's use
+asks for the password, so it verifies the user. A raw platform key's shows
+nothing a verifier reads, so it never verifies the user, and since it
+answers everyday acts only, its answer to any root act or protected act is
+refused by name (`PlatformKeyAnswersEverydayOnly`), before the tier check,
+so the person reads what to register. Whether
+the acting node really asked stays the caller's question, as for every
+root act.
 
 Delegation that answers without the person, bounded to one named device, a
 count and an expiry (operator 11-17), would plug in here as another
@@ -2097,7 +2112,7 @@ impl Act {
     pub fn challenge(&self, request_id: [u8; 32]) -> Option<RootActChallenge> {
         match &self.asked {
             Asked::Root { payload, kind, genesis_did, acting_node } => {
-                Some(RootActChallenge::new(payload, request_id, *kind, genesis_did.clone(), *acting_node))
+                Some(RootActChallenge::new(payload, request_id, *kind, *genesis_did, *acting_node))
             }
             Asked::Protected(_) => None,
         }
@@ -2204,6 +2219,8 @@ pub enum NotApproved {
     Refused(Refusal),
     #[error("the act needs the user verified, and the answer verified only their presence")]
     BelowTier,
+    #[error("this device's platform key (Touch ID / Windows Hello) answers everyday acts only; register a passkey or a security key for this act")]
+    PlatformKeyAnswersEverydayOnly,
     #[error("the answer is the operating root's, and this verifier holds no operating root to check it against")]
     NoOperatingRoot,
     #[error("the operating root's signature does not verify over this act's payload")]
@@ -2236,9 +2253,10 @@ pub fn verify_approval(
                 Asked::Protected(challenge) => verify_protected_act(&root, challenge, assertion),
             }
             .map_err(NotApproved::Refused)?;
-            let verified = flags.user_verified.unwrap_or_else(|| {
-                matches!(root.kind(), CredentialKind::PlatformBound { .. } | CredentialKind::PasswordWrapped)
-            });
+            if matches!(root.kind(), CredentialKind::PlatformBound { .. }) {
+                return Err(NotApproved::PlatformKeyAnswersEverydayOnly);
+            }
+            let verified = flags.user_verified.unwrap_or_else(|| matches!(root.kind(), CredentialKind::PasswordWrapped));
             if act.needs == Needs::UserVerification && !verified {
                 return Err(NotApproved::BelowTier);
             }
@@ -2349,6 +2367,48 @@ fn a_presence_only_answer_to_an_act_that_needs_user_verification_is_refused() {
     assert!(verify_approval(&presence, &touched, &keys, None, NOW).is_ok(), "a touch answers an act that needs only presence");
 }
 
+/// A raw platform key answers everyday acts only: its answer to a device
+/// certificate, a capability grant, a credential registration or a protected
+/// act is no approval, where a passkey showing user presence and
+/// verification approves each, and a password-wrapped key answers as it
+/// always has. The platform key is named before the tier is read, so a
+/// registration says what to register too.
+#[test]
+fn a_raw_platform_key_answers_no_root_act_and_no_protected_act() {
+    let (platform, passkey, wrapped) = (TestKey::p256(5), TestKey::p256(6), TestKey::ed25519(9));
+    let (platform, passkey, wrapped) = (
+        (platform.credential(platform_kind()), platform),
+        (passkey.credential(webauthn_kind()), passkey),
+        (wrapped.credential(CredentialKind::PasswordWrapped), wrapped),
+    );
+    let keys = Registered(vec![platform.0.clone(), passkey.0.clone(), wrapped.0.clone()]);
+    let root = |kind| Act::new(b"alice-act".to_vec(), kind, ALICE, LAPTOP, Needs::Presence, NOW + 60_000);
+    let dispatch = ProtectedActChallenge { kind: ProtectedActKind::CellDispatch, act: [0x5a; 32], door: "arca/cells".into(), acting_node: LAPTOP };
+    let encoded = |act: &Act| act.challenge([0x33; 32]).map_or_else(|| dispatch.encode(), |challenge| challenge.encode());
+    for (act, platform_refused, case) in [
+        (root(RootActKind::DeviceCertificate), NotApproved::PlatformKeyAnswersEverydayOnly, "a device certificate"),
+        (root(RootActKind::CapabilityGrant), NotApproved::PlatformKeyAnswersEverydayOnly, "a capability grant"),
+        (root(RootActKind::CredentialRegistration), NotApproved::PlatformKeyAnswersEverydayOnly, "a credential registration"),
+        (Act::protected(dispatch.clone(), Needs::Presence, NOW + 60_000), NotApproved::PlatformKeyAnswersEverydayOnly, "a protected act"),
+    ] {
+        let signed = encoded(&act);
+        let answer = |(credential, _): &(UserCredential, TestKey), assertion| {
+            Answer::Credential { request_id: [0x33; 32], credential: credential.credential_ref(), assertion }
+        };
+        let by_platform = answer(&platform, raw(&platform.1, &signed));
+        assert_eq!(verify_approval(&act, &by_platform, &keys, None, NOW), Err(platform_refused), "{case}: a raw platform key");
+        let hash: [u8; 32] = Sha256::digest(&signed).into();
+        let by_passkey = answer(&passkey, webauthn(&passkey.1, RP_ID, FLAG_UP | FLAG_UV, client_data("webauthn.get", &hash)));
+        assert!(matches!(verify_approval(&act, &by_passkey, &keys, None, NOW), Ok(Approved::Credential { .. })),
+            "{case}: a passkey showing user presence and verification");
+        let by_wrapped = answer(&wrapped, raw(&wrapped.1, &signed));
+        assert!(matches!(verify_approval(&act, &by_wrapped, &keys, None, NOW), Ok(Approved::Credential { .. })),
+            "{case}: a password-wrapped key, as before");
+    }
+    let said = NotApproved::PlatformKeyAnswersEverydayOnly.to_string();
+    assert!(said.contains("platform key (Touch ID / Windows Hello)") && said.contains("register a passkey or a security key"), "{said}");
+}
+
 #[test]
 fn a_kind_that_needs_user_verification_asks_for_it_whatever_the_caller_says() {
     let act = Act::new(b"a-new-key".to_vec(), RootActKind::CredentialRegistration, ALICE, LAPTOP, Needs::Presence, NOW);
@@ -2418,7 +2478,7 @@ that link `x0k-entry-types`.
 ```toml {#manifest file="Cargo.toml"}
 [package]
 name = "x0k-user-credential"
-version = "0.1.0"
+version = "0.2.1"
 edition = { workspace = true }
 license = "MIT"
 description = "A person's user credentials, the challenge a root act's assertion signs, and the check of its four assertion formats"
@@ -2636,12 +2696,12 @@ fn a_platform_key_answers_with_a_raw_p256_signature() {
     verify_root_act(&key.credential(platform_kind()), &challenge, &raw(&key, &challenge.encode())).unwrap();
 }
 
-/// A platform-bound credential names its device and may approve another
-/// node's act: its signature over a challenge naming another acting node
-/// verifies here. Which device carried the answer is the acting node's
-/// check, not this crate's.
+/// A platform-bound credential's signature over a challenge naming another
+/// acting node verifies here like any signature. Whether its answer approves
+/// an act is each verifier's check, which refuses it for every root act and
+/// protected act (`verify_approval`), not this pure one.
 #[test]
-fn a_platform_key_approves_another_nodes_act() {
+fn a_platform_keys_signature_verifies_over_another_nodes_challenge() {
     let key = TestKey::p256(3);
     let credential = key.credential(platform_kind());
     let elsewhere = RootActChallenge { acting_node: SERVER, ..device_certificate(b"alice-phone-certificate", ALICE) };
@@ -2872,7 +2932,7 @@ fn an_approval_credential_assertion_by_the_same_key_is_no_root_act() {
 /// The SSHSIG signed data (OpenSSH PROTOCOL.sshsig) over `message`.
 fn sshsig_signed_data(namespace: &str, message: &[u8]) -> Vec<u8> {
     let digest = Sha512::digest(message);
-    let fields: [&[u8]; 4] = [namespace.as_bytes(), b"", b"sha512", digest.as_slice()];
+    let fields: [&[u8]; 4] = [namespace.as_bytes(), b"", b"sha512", &digest];
     let mut data = b"SSHSIG".to_vec();
     for field in fields {
         data.extend_from_slice(&(field.len() as u32).to_be_bytes());

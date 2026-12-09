@@ -1,7 +1,7 @@
 //! Password-wrapped signing keys — the password kind of user credential.
 //!
-//! `corpora/x0k/decisions/architecture/substrate/identity.md` §2 names three
-//! kinds of user credential; this module is the password-wrapped one: an
+//! x0k's identity design names three kinds of user credential; this module
+//! is the password-wrapped one: an
 //! Ed25519 signing key sealed under a key that Argon2id derives from a
 //! password. The sealed form, [`WrappedKey`], is plain data that syncs like
 //! any other bytes; opening it puts the secret in memory for one act and
@@ -15,9 +15,9 @@
 //!
 //! - **KDF:** Argon2id v1.3, 64 MiB of memory, three passes, four lanes,
 //!   a 32-byte output — RFC 9106 §4's second recommended setting, sized for
-//!   an interactive unlock on a phone or laptop. One derivation took
-//!   0.13–0.17 s on one core of arca's Ryzen 9 9950X (OpenSSL 3.6's
-//!   Argon2id, same parameters); a laptop core takes roughly 0.3–0.6 s. The
+//!   an interactive unlock on a phone or laptop. One derivation takes
+//!   roughly 0.15 s on one core of a current desktop CPU and 0.3–0.6 s on
+//!   a laptop core. The
 //!   `argon2` crate fills the four lanes on one thread, so the unlock costs
 //!   the same single-core time, while the lanes still set an attacker's
 //!   memory-hardness. These are version 1's settled parameters: a phone
@@ -79,6 +79,7 @@
 //! normalized password and the derived AES key are zeroized when they drop. Argon2id's 64 MiB of
 //! work memory is not: the `argon2` crate frees it without clearing it.
 
+#![allow(deprecated)] // aes-gcm 0.10 pins generic-array 0.14
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, Nonce,

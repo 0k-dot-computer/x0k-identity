@@ -15,13 +15,19 @@ use std::path::Path;
 use tracing::{debug, info};
 use zeroize::Zeroizing;
 
-/// Result of a FIDO2 unlock attempt
-#[derive(Debug)]
+/// Result of a FIDO2 unlock attempt. Its Debug names the type and no byte
+/// of either secret.
 pub struct Fido2UnlockResult {
     /// Decrypted seed phrase
     pub seed_phrase: String,
     /// Decrypted iroh secret key bytes
     pub iroh_secret_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Fido2UnlockResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fido2UnlockResult").finish_non_exhaustive()
+    }
 }
 
 /// Attempt to unlock identity using FIDO2 hardware token

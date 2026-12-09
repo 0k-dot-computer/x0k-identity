@@ -1,9 +1,8 @@
 //! The operating root — the key a person's DID currently names.
 //!
-//! `corpora/x0k/decisions/architecture/substrate/identity.md`
-//! § "Amendment — 2026-09-22: an identity is a succession of keys under a cold
-//! root" puts three keys in order of precedence, and this module is the line
-//! between the first two.
+//! x0k's identity design makes an identity a succession of keys under a cold
+//! root. It puts three keys in order of precedence, and this module is the
+//! line between the first two.
 //!
 //! The **rotation root** is the seed phrase, and it is cold: it signs
 //! succession facts and nothing else, and a daemon never needs it. The
@@ -15,19 +14,19 @@
 //!
 //! ## The two schemes, and why both are permanent
 //!
-//! Before the amendment there was one key. `DerivedKeys::from_seed` took the
-//! first 32 bytes of the BIP39 seed verbatim, and that key was the DID, the
-//! signing key, the pairing payload, and — read back through the amendment —
-//! the operating root too. Every identity that exists today is that shape.
+//! The original scheme has one key. `DerivedKeys::from_seed` takes the
+//! first 32 bytes of the BIP39 seed verbatim, and that key is the DID, the
+//! signing key, the pairing payload, and — read through the succession
+//! model — the operating root too. Every identity minted under it keeps that
+//! shape.
 //!
 //! So [`RootScheme`] has two arms and keeps both forever:
 //!
 //! - [`RootScheme::Legacy`] — the operating root *is* the seed-derived key.
-//!   An identity created before 2026-09-22 reads this way, its DID is
+//!   An identity minted under the original scheme reads this way, its DID is
 //!   unchanged, its signatures verify as they always did, and its owner is
-//!   asked for no migration. The amendment is explicit that a rotation is the
-//!   owner's move to make, not something a software update performs on their
-//!   behalf.
+//!   asked for no migration. A rotation is the owner's move to make, not
+//!   something a software update performs on their behalf.
 //! - [`RootScheme::HkdfV1`] — the operating root is HKDF-expanded from the
 //!   seed under [`OPERATING_ROOT_LABEL`]. Identities created from now on are
 //!   this shape, and the seed phrase goes cold the moment it has been used.
@@ -103,7 +102,7 @@ pub fn carries_scheme_tag(entropy: &[u8]) -> bool {
 pub enum RootScheme {
     /// The operating root is the seed-derived signing key itself —
     /// `seed[0..32]`, exactly what `DerivedKeys::from_seed` has always
-    /// produced. Every identity created before the 2026-09-22 amendment.
+    /// produced. Every identity minted under the original one-key scheme.
     Legacy,
     /// The operating root is HKDF-SHA256 expanded from the 64-byte seed under
     /// [`OPERATING_ROOT_LABEL`]. Every identity created after it.
@@ -157,7 +156,7 @@ impl RootScheme {
 /// Which key an identity is currently operating under, and how far along its
 /// succession it is.
 ///
-/// The amendment moves a person's current key by a *succession fact* rather
+/// A person's current key moves by a *succession fact* rather
 /// than by re-deriving: the [`RootScheme`] says how the seed reached this
 /// operating root, and `epoch` counts the successions that have moved it.
 /// Both start at genesis — epoch 0, predecessor none — and an identity that
@@ -200,7 +199,7 @@ impl KeyLineage {
         }
     }
 
-    /// What every identity created before the 2026-09-22 amendment is.
+    /// What every identity minted under the original one-key scheme is.
     ///
     /// Named rather than spelled out at each call site, because "the signing
     /// key IS the operating root, and no succession fact exists or is owed"
@@ -212,7 +211,7 @@ impl KeyLineage {
 /// The rotation root: `seed[0..32]`, the cold key at the top of precedence.
 ///
 /// This is byte-for-byte what `DerivedKeys::from_seed` has always returned,
-/// and saying so is the point. The amendment does not change what the seed
+/// and saying so is the point. The succession model does not change what the seed
 /// phrase derives; it changes what that key is *for*. Under
 /// [`RootScheme::Legacy`] it is still the operating key as well, because
 /// that is what those identities were built as.
@@ -270,7 +269,7 @@ mod tests {
 
     /// The load-bearing compatibility claim: the rotation root is the key
     /// legacy identities already have. If this ever drifts, every identity
-    /// created before 2026-09-22 changes DID silently.
+    /// minted under the original scheme changes DID silently.
     #[test]
     fn rotation_root_is_the_first_32_seed_bytes() {
         let seed = seed();
@@ -301,7 +300,7 @@ mod tests {
         );
     }
 
-    /// The separation the amendment exists for: holding what a device holds
+    /// The separation the succession model exists for: holding what a device holds
     /// is not holding what signs successions.
     #[test]
     fn hkdf_operating_root_is_not_the_rotation_root() {

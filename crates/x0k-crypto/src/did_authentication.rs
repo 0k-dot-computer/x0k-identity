@@ -110,6 +110,12 @@ pub struct PeerAuthState {
     blocked_until: Option<std::time::Instant>,
 }
 
+impl Default for PeerAuthState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PeerAuthState {
     pub fn new() -> Self {
         Self {

@@ -248,8 +248,9 @@ pub struct NewCredential {
     pub cred_protect: Option<u8>,
 }
 
-/// What a makeCredential asks of the key.
-#[derive(Debug, Clone, Copy)]
+/// What a makeCredential asks of the key. Its Debug prints whether a PIN
+/// was given, never the PIN.
+#[derive(Clone, Copy)]
 pub struct CredentialRequest<'a> {
     pub rp_id: &'a str,
     /// The bytes whose SHA-256 is the clientDataHash.
@@ -259,6 +260,18 @@ pub struct CredentialRequest<'a> {
     /// Credential ids the key must not already hold (the excludeList).
     pub exclude: &'a [Vec<u8>],
     pub pin: Option<&'a str>,
+}
+
+impl std::fmt::Debug for CredentialRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialRequest")
+            .field("rp_id", &self.rp_id)
+            .field("client_data", &self.client_data)
+            .field("user_id", &self.user_id)
+            .field("exclude", &self.exclude)
+            .field("pin", &self.pin.map(Pin))
+            .finish()
+    }
 }
 
 /// A raw assertion, as reported by an authenticator.
