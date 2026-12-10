@@ -12,7 +12,8 @@ WebAssembly (`wasm32-unknown-unknown`) support across the pure-Rust identity and
   - Browser and Bun/Node WASM callers depending on `x0k-identity` or `x0k-crypto` with `default-features = false` (plus `getrandom` `js`/`wasm_js` in their WASM wrapper) compile cleanly to `wasm32-unknown-unknown` with no `tokio` or `mio` in the dependency graph.
   - All pure-Rust primitives stay available without `tokio-fs`: `SeedPhrase` (24-word `0x0c0`-tagged `hkdf-v1` BIP39 with zeroize), `Did`, `derive_operating_root`, `rotation_root`, `default_genesis_commitment`, `derive_upgrade_key`, `derive_operating_upgrade_key`, `CompositeSuiteVerifier` (all 6 classical/PQ/hybrid suites), `HybridReceiveKeypair` (`X25519 + ML-KEM-768`), `KeyHistory`, `UpgradeHistory`, and `DeviceRegistry`.
 - **Security fix: `Debug` printed secrets in `0.1.0`.** Under `{:?}`, `x0k-fido2`'s `Fido2UnlockResult` printed the decrypted seed phrase and the iroh secret key, `x0k-fido2`'s `CredentialRequest` printed the PIN, and `x0k-crypto`'s `SecureStorageConfig` printed the storage password (`Software`) and the FIDO2 key (`Fido2`). In `0.2.1`, `Fido2UnlockResult` prints its type name only, `CredentialRequest` prints `Pin(..)` in the PIN's place, and `SecureStorageConfig` prints the variant and the storage path only. If you logged one of these with `0.1.0`, treat what it held as exposed to wherever that log went.
-- **All five crates bumped to `0.2.1`** (`x0k-user-credential`, `x0k-identity-types`, `x0k-crypto`, `x0k-fido2`, `x0k-identity`).
+- **Added `x0k-identity-wasm 0.2.1`**: public-verbs-only `wasm-bindgen` crate (`default-features = false`, 19 allowlisted exports, zero `mint`/`derive`/root secrets, strict Ed25519 verification, W3 WebCrypto framing, `Zeroizing` KEM seal, and explicit-anchor `fold_device_registry_json`). Browser integrators should default to the `"hkdf-v1"` anchor; `"legacy"` is retained only for pre-`hkdf-v1` single-key Ed25519 identities and is weaker because the hot operating key is its own anchor.
+- **All six crates at `0.2.1`** (`x0k-user-credential`, `x0k-identity-types`, `x0k-crypto`, `x0k-fido2`, `x0k-identity`, `x0k-identity-wasm`).
 
 ## [0.2.0]
 
@@ -43,4 +44,4 @@ WebAssembly (`wasm32-unknown-unknown`) support across the pure-Rust identity and
 
 ## [0.1.0]
 
-First standalone release of the five crates and the `x0k-identity` CLI. Superseded by `0.2.0`; see its notes before using `0.1.0` with a real phrase.
+First standalone release of the five crates and the `x0k-identity` CLI. Superseded by `0.2.1`; see its notes and `0.2.0`'s before using `0.1.0` with a real phrase.

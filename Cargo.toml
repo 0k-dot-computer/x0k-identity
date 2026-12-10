@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/x0k-user-credential", "crates/x0k-identity-types", "crates/x0k-crypto", "crates/x0k-fido2", "crates/x0k-identity",
+members = ["crates/x0k-user-credential", "crates/x0k-identity-types", "crates/x0k-crypto", "crates/x0k-fido2", "crates/x0k-identity", "crates/x0k-identity-wasm",
 ]
 
 [workspace.package]

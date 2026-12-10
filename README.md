@@ -3,11 +3,11 @@
 
 One person identity across every machine, one keypair per device, passkey and hardware-key root approval, and in-protocol post-quantum cryptographic upgrades (gated: an upgrade applies only under the identity's pin or, for a legacy identity, its DID key's statement) — with zero sync engine, database, or daemon required.
 
-`x0k-identity` is extracted directly from [x0k](https://0k.computer) as a standalone MIT workspace of five Rust crates and a JSON-in/JSON-out CLI (`x0k-identity`).
+`x0k-identity` is extracted directly from [x0k](https://0k.computer) as a standalone MIT workspace of six Rust crates and a JSON-in/JSON-out CLI (`x0k-identity`).
 
 It is early (`0.2.1`), so Rust APIs may tighten as outside adopters exercise them. What it already holds steady are the wire encodings, `0x0c0`-tagged 24-word BIP39 `hkdf-v1` key derivation, canonical `did:key:z6Mk…` spelling, KERI-style chained pre-rotation commitments, and device certificate/revocation folds.
 
-**Do not use `0.1.0` with a real phrase.** Its CLI took phrases and seeds as arguments and printed seeds to stdout, and its `sign` signed raw bytes with identity keys. If you ran `0.1.0` with a real phrase, treat that phrase as exposed to wherever its arguments and output went: shell history, process listings, terminal scrollback and logs. [`CHANGELOG.md`](CHANGELOG.md) says what `0.2.0` changes.
+**Do not use `0.1.0` with a real phrase.** Its CLI took phrases and seeds as arguments and printed seeds to stdout, its `sign` signed raw bytes with identity keys, and `Debug` on three types printed a seed phrase, a secret key, a PIN or a storage password. If you ran `0.1.0` with a real phrase, treat that phrase as exposed to wherever its arguments, output and logs went: shell history, process listings, terminal scrollback and log files. [`CHANGELOG.md`](CHANGELOG.md) says what `0.2.1` changes.
 
 ## What it claims
 
@@ -24,6 +24,7 @@ It is early (`0.2.1`), so Rust APIs may tighten as outside adopters exercise the
 | `x0k-crypto` | 24-word `0x0c0`-tagged `hkdf-v1` BIP39 derivation, PQ/hybrid signing (`Ed25519`, `ES256`, `ES384`, `ML-DSA-65`, `SLH-DSA`, `HybridEd25519MlDsa65`), `X25519 + ML-KEM-768` hybrid KEM, and encrypted key storage |
 | `x0k-fido2` | Desktop CTAP2 USB HID security key enrollment, approval assertions, and key derivation |
 | `x0k-identity` | Person vs per-device identity lifecycle, encrypted storage, and the `x0k-identity` CLI |
+| `x0k-identity-wasm` | Public-verb WebAssembly (`wasm-bindgen`) bindings: DIDs, 6-suite PQ verify, KERI commitments, hybrid KEM seal, W3 WebCrypto domain framing, and explicit-anchor `DeviceRegistry` fold |
 
 ## Quick start (CLI)
 
@@ -74,6 +75,16 @@ x0k-identity kem open --envelope-hex <env-hex> --aad context --out ./opened.hex
 - **The local-x0kd check is advisory, and same-user only.** Neither root act runs while an x0kd of yours on this machine may hold the identity: a `daemon.status` under `profiles/*/` of `$X0K_HOME`, `$C0K_HOME`, `~/.0k` or `/tmp/.0k` naming a socket that exists, whether it answers or not, or a status that cannot be read. A root or status file another user owns is ignored, so no other user can block the check or name a socket for it. It cannot see another user's x0kd or one on another machine.
 - **The hybrid KEM is not wired into x0k itself.** `kem` seals and opens `X25519 + ML-KEM-768` envelopes for this crate's callers; no x0k transport or store uses it yet.
 
+## WebAssembly (`x0k-identity-wasm`)
+
+`x0k-identity-wasm` exposes **public verbs only** over `x0k-identity` (`default-features = false`, zero `tokio` or `mio`): DID encode/decode/canonicalize and strict Ed25519 verification, tagged 6-suite PQ/hybrid key and signature verification, KERI rotation commitments, `X25519 + ML-KEM-768` public-key sealing (with `Zeroizing` plaintext cleanup), W3 domain-separated payload framing (`wasm_sign_payload` / `verify_wasm_signature_json`) for non-extractable WebCrypto device keys, and explicit-anchor `DeviceRegistry` folding (`fold_device_registry_json`). No `mint`, `derive`, or root/upgrade/rotation secret material crosses the WASM boundary.
+
+### Choosing the `anchor` in `fold_device_registry_json`
+
+- **Default to `"hkdf-v1"` for all browser and JS integrators** (and every identity minted under the `0x0c0`-tagged 24-word BIP39 `hkdf-v1` hierarchy). `"hkdf-v1"` requires both `genesisDid` and a distinct cold `rotationRootPubHex`, so a compromised operating key cannot take over recovery or install an unauthorized suite upgrade.
+- **When `"legacy"` is still needed:** only when verifying pre-`hkdf-v1` single-key Ed25519 identities (older 64-hex / legacy DIDs created without a separate cold rotation root).
+- **Why `"legacy"` is weaker than `"hkdf-v1"`:** under `"legacy"`, the hot operating DID key is its own anchor. Anyone holding that operating key can sign a `RotationAnchorStatement` or succession, and the anchor holds only while Ed25519 holds — there is no separate cold rotation root to outlast a stolen operating key or a classical break of Ed25519.
+
 ## Literate source and decisions
 
 ### `corpora/x0k/implementation/identity/`
@@ -84,6 +95,7 @@ x0k-identity kem open --envelope-hex <env-hex> --aad context --out ./opened.hex
 - [device certificates — per-device keys, classes, roles, revocation, and the device registry fold](implementation/identity/device-certificates.md) — Per-device certificates (Ed25519 and suite-agile v2), device classes and key roles, device revocations, and the order-insensitive DeviceRegistry fold answering whether a device key belongs to an owner at a given timestamp.
 - [device grants — bounded enrollment delegations and verifier checks](implementation/identity/device-grants.md) — Pure-Rust enrollment delegation types (EnrollmentDelegation, GrantTerms, GrantedCertificate, GrantRevocation, GrantedActs) checked by every door without Willow or daemon dependencies.
 - [x0k-identity-types: standalone identity, key-history, and device-certificate primitives](implementation/identity/identity-types.md) — Pure-Rust leaf crate holding Did, NodeId, CryptoSignature, CleartextIdentity, durable record_file writes, and the Timestamp contract shared across x0k-identity, x0k-crypto, x0k-entry-types, and x0k-types with zero Willow or daemon dependencies.
+- [x0k-identity-wasm: public-verb WebAssembly bindings for x0k-identity](implementation/identity/identity-wasm.md) — Thin MIT wasm-bindgen crate exposing x0k-identity's public verification, DID, commitment, hybrid KEM seal, W3 WebCrypto domain-prefix, and explicit-anchor DeviceRegistry fold verbs for browser and Bun runtimes with zero secret-handling or root-signing exports.
 - [key history credentials — a person's user credentials are root keys of their key history, and a revocation ends one at its place in the causal order](implementation/identity/key-history-credentials.md) — A credential fact registers or revokes one user credential as a root key of the owner's key history: a root act approved by a registered credential's assertion with user verification, or by an operating root, naming the credential facts and the other root acts it causally follows, successions among them; the one order-insensitive fold that places the facts in causal order, judges each at its place, applies the remover rule (a revoked key's concurrent revocations and registrations are void unless aimed at a key that revoked it), cascades through voided registrations, takes the credentials an accepted succession installs as root keys beside the operating root, cuts a retired operating root and a credential a succession retires off at the first notice of the retirement, refuses a second registration of a key fingerprint, fails closed while facts wait, and answers which keys are root at a frontier, whether an act survived, and what a revocation keeps.
 - [key history succession — operating-root succession and rotation anchor statements](implementation/identity/key-history-succession.md) — KeyAnchor, RotationAnchorStatement (v1 and v2 with pre-rotation commitment), SuccessionFact, and the order-insensitive KeyHistory fold tracking operating roots and installed user credentials across epochs.
 - [x0k-user-credential: what a person's credential signs, and how the acting node checks it](implementation/identity/user-credential.md) — A user credential (WebAuthn with its allowed origins, platform-bound or password-wrapped, ES256 or EdDSA), its stable reference and its key fingerprint; the one domain-separated challenge a root act's assertion signs, naming the payload hash, the request id, the act's kind and namespace, the owner's typed genesis DID and the acting node; the four assertion formats (WebAuthn client data, raw CTAP2, a secure-hardware P-256 signature, an Ed25519 signature) and the pure check that refuses each mismatch by name and reports the authenticator's flags; and the act-key certificate, a credential's assertion that hands one payload to a fresh Ed25519 key, its expiry checked once by the issuing node.

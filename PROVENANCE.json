@@ -1,8 +1,8 @@
 {
   "schema": "x0k.provenance/v1",
   "publication_uri": "x0k:publication/x0k-identity",
-  "corpus_rev": "lltrwwsuzqkqkqmtvyyxowvtxzuotvrx",
-  "corpus_commit": "492b30a597ed245c13cc3091e2f02aabea884541",
+  "corpus_rev": "swkzzunoksqoxzytvmwunvvpylpxtspr",
+  "corpus_commit": "eabf9b635b06407c5759a132552de20f7efc1628",
   "path_map": {
     "decisions/architecture/substrate/identity-public-surface.md": "corpora/x0k/decisions/architecture/substrate/identity-public-surface.md",
     "implementation/identity/crypto-upgrade.md": "corpora/x0k/implementation/identity/crypto-upgrade.md",
@@ -11,6 +11,7 @@
     "implementation/identity/device-certificates.md": "corpora/x0k/implementation/identity/device-certificates.md",
     "implementation/identity/device-grants.md": "corpora/x0k/implementation/identity/device-grants.md",
     "implementation/identity/identity-types.md": "corpora/x0k/implementation/identity/identity-types.md",
+    "implementation/identity/identity-wasm.md": "corpora/x0k/implementation/identity/identity-wasm.md",
     "implementation/identity/key-history-credentials.md": "corpora/x0k/implementation/identity/key-history-credentials.md",
     "implementation/identity/key-history-succession.md": "corpora/x0k/implementation/identity/key-history-succession.md",
     "implementation/identity/user-credential.md": "corpora/x0k/implementation/identity/user-credential.md"
@@ -21,7 +22,8 @@
     "x0k-identity-types",
     "x0k-crypto",
     "x0k-fido2",
-    "x0k-identity"
+    "x0k-identity",
+    "x0k-identity-wasm"
   ],
   "excluded": [
     "postcard-serializable",
@@ -45,6 +47,7 @@
     "implementation/identity/device-certificates.md",
     "implementation/identity/device-grants.md",
     "implementation/identity/identity-types.md",
+    "implementation/identity/identity-wasm.md",
     "implementation/identity/key-history-credentials.md",
     "implementation/identity/key-history-succession.md",
     "implementation/identity/user-credential.md"
@@ -95,6 +98,7 @@
       "x0k-fido2": "MIT",
       "x0k-identity": "MIT",
       "x0k-identity-types": "MIT",
+      "x0k-identity-wasm": "MIT",
       "x0k-user-credential": "MIT"
     }
   }

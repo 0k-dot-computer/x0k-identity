@@ -1,0 +1,25 @@
+{
+  "source": "implementation/identity/identity-wasm.md",
+  "source_hash": "b4ae91cb54bcbf64",
+  "pipelines": [
+    {
+      "kind": "identity-tangle",
+      "input_hashes": {},
+      "config_hash": "4df40509ae183445",
+      "outputs": [
+        {
+          "path": "crates/x0k-identity-wasm/Cargo.toml",
+          "hash": "49565bf3af8c07b9"
+        },
+        {
+          "path": "crates/x0k-identity-wasm/src/lib.rs",
+          "hash": "b332a65fa762e684"
+        },
+        {
+          "path": "crates/x0k-identity-wasm/tests/wasm_contract.rs",
+          "hash": "5bd9a40de0ba6cba"
+        }
+      ]
+    }
+  ]
+}
