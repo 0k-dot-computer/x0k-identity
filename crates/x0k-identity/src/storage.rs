@@ -353,13 +353,20 @@ impl IdentityStorage {
         })
     }
 
-    /// Save an identity to storage
-    /// The seed phrase is encrypted using secure software storage
-    pub async fn save_identity(
-        &self,
-        identity: &Identity,
-        seed_phrase: &SeedPhrase,
-    ) -> Result<(), StorageError> {
+    /// Save a root-holding identity to storage.
+    ///
+    /// Persists only the wrapped operating root (`operating_root.secure`), the
+    /// wrapped iroh secret key (`iroh_secret_key.secure`), and `identity.json`
+    /// (carrying the rotation-root pin). Neither the recovery phrase nor the
+    /// raw seed is ever written to disk.
+    pub async fn save_identity(&self, identity: &Identity) -> Result<(), StorageError> {
+        // RAW_OPERATING_ROOT_OK: persisting wrapped operating root to secure storage, not signing a root act
+        let operating_root = identity.operating_root().ok_or_else(|| {
+            StorageError::WriteFailed(
+                "this identity holds a certified device key; save it with save_device_credential"
+                    .to_string(),
+            )
+        })?;
         let identity_data = stored_identity_data(identity);
 
         let json = serde_json::to_string_pretty(&identity_data)
@@ -368,15 +375,14 @@ impl IdentityStorage {
         let identity_path = self.storage_path.join("identity.json");
         write_identity_record(identity_path.clone(), json).await?;
 
-        // Encrypt and store the seed phrase securely
-        let seed_phrase_str = seed_phrase.as_phrase();
-        let seed_phrase_bytes = seed_phrase_str.as_bytes();
+        // Encrypt and store only the operating root (never the seed phrase or raw seed).
+        let operating_root_bytes = operating_root.to_bytes();
         self.secure_storage
-            .store_secure("seed_phrase", seed_phrase_bytes)
+            .store_secure("operating_root", &operating_root_bytes)
             .await
             .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
 
-        // Encrypt and store the iroh secret key securely
+        // Encrypt and store the iroh secret key securely.
         let iroh_secret_key_bytes = identity.iroh_secret_key().to_bytes();
         self.secure_storage
             .store_secure("iroh_secret_key", &iroh_secret_key_bytes)
@@ -384,7 +390,7 @@ impl IdentityStorage {
             .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
 
         debug!(
-            "Saved identity to {:?} with encrypted seed phrase and iroh secret key",
+            "Saved identity to {:?} with encrypted operating root and iroh secret key (no phrase persisted)",
             identity_path
         );
         Ok(())
@@ -427,12 +433,27 @@ impl IdentityStorage {
             )?)));
         }
 
-        // Load and decrypt the seed phrase
+        // Post-row-48 stores hold only the wrapped operating root, never the phrase.
+        if self
+            .secure_storage
+            .exists_secure("operating_root")
+            .await
+            .map_err(|e| StorageError::ReadFailed(e.to_string()))?
+        {
+            let operating_root_bytes =
+                operations::load_operating_root_key(&*self.secure_storage).await?;
+            let identity = operations::reconstruct_identity_from_session_keys(
+                stored_data,
+                &operating_root_bytes,
+                iroh_secret_key,
+                &self.storage_path,
+            )?;
+            return Ok(Some(loaded("operating_root", identity)));
+        }
+
+        // Read-only fallback for legacy pre-row-48 stores already on disk.
         let seed_phrase = operations::load_seed_phrase(&*self.secure_storage).await?;
-
-        // Reconstruct the full identity
         let identity = self.reconstruct_from_seed(stored_data, seed_phrase, iroh_secret_key).await?;
-
         Ok(Some(loaded("seed", identity)))
     }
 
@@ -513,6 +534,15 @@ impl IdentityStorage {
     }
 
     /// Load and decrypt the seed phrase
+    /// Test-only helper: write a pre-row-48 encrypted `seed_phrase.secure` so
+    /// legacy-compatibility tests (e.g. `reveal_seed_oracle`) can exercise the
+    /// read-only fallback without re-enabling phrase persistence in production.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn save_legacy_seed_phrase_for_tests(&self, phrase_bytes: &[u8]) -> Result<(), StorageError> {
+        self.secure_storage.store_secure("seed_phrase", phrase_bytes).await.map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn load_seed_phrase(&self) -> Result<SeedPhrase, StorageError> {
         operations::load_seed_phrase(&*self.secure_storage).await
     }
@@ -527,17 +557,12 @@ impl IdentityStorage {
                 .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
         }
 
-        // Delete the encrypted seed phrase
-        self.secure_storage
-            .delete_secure("seed_phrase")
-            .await
-            .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
-
-        // Delete the encrypted iroh secret key
-        self.secure_storage
-            .delete_secure("iroh_secret_key")
-            .await
-            .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        for name in ["operating_root", "device_key", "seed_phrase", "iroh_secret_key"] {
+            self.secure_storage
+                .delete_secure(name)
+                .await
+                .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        }
 
         debug!("Deleted identity, encrypted seed phrase, and iroh secret key from storage");
         Ok(())
@@ -567,19 +592,16 @@ impl IdentityStorage {
         x0k_fido2::enrollment::has_enrollment(&self.storage_path)
     }
 
-    /// Save identity encrypted with a FIDO2-derived key
+    /// Save identity encrypted with a FIDO2-derived key (never persisting the seed phrase).
     ///
-    /// Creates FIDO2-encrypted copies of the seed phrase and iroh secret key.
-    /// Also saves identity metadata (identity.json) if it doesn't exist yet
-    /// (i.e., when creating a new identity directly on FIDO2).
+    /// Stores the FIDO2-wrapped operating root (or certified device key) and
+    /// iroh secret key, plus `identity.json` if not already present.
     #[cfg(feature = "fido2")]
     pub async fn save_identity_fido2(
         &self,
         identity: &Identity,
-        seed_phrase: &SeedPhrase,
         fido2_key: &[u8; 32],
     ) -> Result<(), StorageError> {
-        // Save identity metadata if not already present
         let identity_path = self.storage_path.join("identity.json");
         if !identity_path.exists() {
             let identity_data = stored_identity_data(identity);
@@ -594,34 +616,35 @@ impl IdentityStorage {
         };
         let fido2_storage = SecureStorageFactory::create(fido2_config);
 
-        // Encrypt seed phrase with FIDO2 key
-        let seed_phrase_str = seed_phrase.as_phrase();
-        fido2_storage
-            .store_secure("seed_phrase", seed_phrase_str.as_bytes())
-            .await
-            .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        // RAW_OPERATING_ROOT_OK: migrating wrapped operating root to FIDO2 storage, not signing a root act
+        if let Some(operating_root) = identity.operating_root() {
+            fido2_storage
+                .store_secure("operating_root", &operating_root.to_bytes())
+                .await
+                .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        } else {
+            fido2_storage
+                .store_secure("device_key", &identity.device_signing_key_bytes())
+                .await
+                .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+        }
 
-        // Encrypt iroh secret key with FIDO2 key
         let iroh_secret_key_bytes = identity.iroh_secret_key().to_bytes();
         fido2_storage
             .store_secure("iroh_secret_key", &iroh_secret_key_bytes)
             .await
             .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
 
-        tracing::info!("Saved FIDO2-encrypted identity data");
+        tracing::info!("Saved FIDO2-encrypted identity data (no phrase persisted)");
         Ok(())
     }
 
-    /// Load identity using a FIDO2-derived key
-    ///
-    /// Decrypts the FIDO2-encrypted copies of seed phrase and iroh key
-    /// and reconstructs the full Identity.
+    /// Load identity using a FIDO2-derived key.
     #[cfg(feature = "fido2")]
     pub async fn load_identity_fido2(
         &self,
         fido2_key: &[u8; 32],
     ) -> Result<Option<Identity>, StorageError> {
-        // Check basic identity metadata exists
         let identity_path = self.storage_path.join("identity.json");
         if !identity_path.exists() {
             return Ok(None);
@@ -633,28 +656,43 @@ impl IdentityStorage {
         };
         let fido2_storage = SecureStorageFactory::create(fido2_config);
 
-        // Check if FIDO2-encrypted files exist
-        if !fido2_storage
-            .exists_secure("seed_phrase")
-            .await
-            .unwrap_or(false)
-        {
+        let has_operating_root = fido2_storage.exists_secure("operating_root").await.unwrap_or(false);
+        let has_device_key = fido2_storage.exists_secure("device_key").await.unwrap_or(false);
+        let has_legacy_seed = fido2_storage.exists_secure("seed_phrase").await.unwrap_or(false);
+        if !(has_operating_root || has_device_key || has_legacy_seed) {
             return Ok(None);
         }
 
-        // Load identity metadata
         let stored_data = operations::load_identity_metadata(&self.storage_path).await?;
-
-        // Load and decrypt seed phrase via FIDO2 key
-        let seed_phrase = operations::load_seed_phrase(&*fido2_storage).await?;
-
-        // Load and decrypt iroh secret key via FIDO2 key
         let iroh_secret_key =
             operations::load_iroh_secret_key(&*fido2_storage, &stored_data.did).await?;
 
-        // Reconstruct the full identity
-        let identity = self.reconstruct_from_seed(stored_data, seed_phrase, iroh_secret_key).await?;
+        if operations::is_device_credential_store(&stored_data) {
+            let device_key_bytes = fido2_storage
+                .retrieve_secure("device_key")
+                .await
+                .map_err(|e| StorageError::ReadFailed(e.to_string()))?
+                .ok_or_else(|| StorageError::ReadFailed("FIDO2 device key not found".to_string()))?;
+            return Ok(Some(loaded("device_credential", operations::reconstruct_identity_from_device_credential(
+                stored_data,
+                &device_key_bytes,
+                iroh_secret_key,
+                &self.storage_path,
+            )?)));
+        }
+        if has_operating_root {
+            let operating_root_bytes = operations::load_operating_root_key(&*fido2_storage).await?;
+            let identity = operations::reconstruct_identity_from_session_keys(
+                stored_data,
+                &operating_root_bytes,
+                iroh_secret_key,
+                &self.storage_path,
+            )?;
+            return Ok(Some(loaded("operating_root", identity)));
+        }
 
+        let seed_phrase = operations::load_seed_phrase(&*fido2_storage).await?;
+        let identity = self.reconstruct_from_seed(stored_data, seed_phrase, iroh_secret_key).await?;
         Ok(Some(loaded("seed", identity)))
     }
 
@@ -753,6 +791,18 @@ impl IdentityStorage {
         identity: &Identity,
         expires_at: impl Into<Option<String>>,
     ) -> Result<(), StorageError> {
+        if identity.holds_operating_root() {
+            return Err(StorageError::WriteFailed(
+                "refusing to write the operating root to plaintext trusted-device storage; \
+                 trusted-device unlock requires a certified device credential"
+                    .to_string(),
+            ));
+        }
+        let certificate = identity.device_certificate().ok_or_else(|| {
+            StorageError::WriteFailed(
+                "trusted-device storage requires a certified device certificate".to_string(),
+            )
+        })?;
         let expires_at = expires_at.into();
         use x0k_crypto::{PlaintextSecureStorage, TrustBackend, TrustMetadata};
 
@@ -763,15 +813,16 @@ impl IdentityStorage {
         #[cfg(not(target_os = "ios"))]
         let storage = PlaintextSecureStorage::new(trusted_path.clone());
 
-        // Store **this device's** key (32 bytes) under the name it has always
-        // had. On a device that holds the operating root the two are one key,
-        // so every enrollment written before the device-key split reads back
-        // byte-identically; on a device admitted under the device-key flow
-        // this is the only key it has, and storing the operating root here
-        // would be storing a key it was deliberately never given.
+        // Store only the certified device key (NEVER the operating root) beside
+        // its certificate and iroh key.
         let device_key_bytes = identity.device_signing_key_bytes();
         storage
             .store_secure("signing_key", &device_key_bytes)
+            .await
+            .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
+
+        storage
+            .store_secure("device_certificate", &certificate.encode())
             .await
             .map_err(|e| StorageError::WriteFailed(e.to_string()))?;
 
@@ -851,11 +902,26 @@ impl IdentityStorage {
         // Load identity metadata
         let stored_data = operations::load_identity_metadata(&self.storage_path).await?;
 
-        // What `signing_key` holds is **this device's** key, and what that key
-        // *is* depends on the device: the operating root on every device that
-        // was handed one, a certified device key on every device admitted
-        // under the device-key flow. `identity.json` is what says which, so
-        // the bytes are never reinterpreted on a guess.
+        // A trusted enrollment written with its own certified device certificate
+        // always opens as a device credential (never holding the operating root),
+        // even when `identity.json` was created by a root-holding store.
+        if let Some(cert_bytes) = storage
+            .retrieve_secure("device_certificate")
+            .await
+            .map_err(|e| StorageError::ReadFailed(e.to_string()))?
+        {
+            return Ok(Some(loaded(
+                "device_credential",
+                operations::reconstruct_identity_from_trusted_certificate(
+                    stored_data,
+                    &signing_key_bytes,
+                    &cert_bytes,
+                    iroh_secret_key,
+                    &self.storage_path,
+                )?,
+            )));
+        }
+
         if operations::is_device_credential_store(&stored_data) {
             return Ok(Some(loaded("device_credential", operations::reconstruct_identity_from_device_credential(
                 stored_data,
@@ -865,7 +931,7 @@ impl IdentityStorage {
             )?)));
         }
 
-        // Reconstruct from session keys (no seed phrase needed)
+        // Read-only fallback for legacy pre-row-48 trusted enrollments already on disk.
         let identity = operations::reconstruct_identity_from_session_keys(
             stored_data,
             &signing_key_bytes,
@@ -884,6 +950,7 @@ impl IdentityStorage {
             use x0k_crypto::SecureStorage;
             let storage = x0k_crypto::KeychainSecureStorage;
             let _ = storage.delete_secure("signing_key").await;
+            let _ = storage.delete_secure("device_certificate").await;
             let _ = storage.delete_secure("iroh_secret_key").await;
         }
 
@@ -961,11 +1028,11 @@ mod tests {
         let config = IdentityConfig {
             storage_path: temp_dir.path().to_path_buf(),
         };
-        let (identity, seed_phrase) = Identity::create_new(config).await.unwrap();
+        let (identity, _seed_phrase) = Identity::create_new(config).await.unwrap();
 
         // Save identity
         storage
-            .save_identity(&identity, &seed_phrase)
+            .save_identity(&identity)
             .await
             .unwrap();
 
@@ -994,7 +1061,7 @@ mod tests {
 
         // Save identity with encrypted seed phrase
         storage
-            .save_identity(&identity, &seed_phrase)
+            .save_identity(&identity)
             .await
             .unwrap();
 
@@ -1012,15 +1079,15 @@ mod tests {
             identity.device_public_key()
         );
 
-        // Verify the seed phrase file is encrypted
-        let seed_phrase_file = temp_dir.path().join("seed_phrase.secure");
-        assert!(seed_phrase_file.exists());
+        // Row 48 (R1): no seed_phrase.secure file is ever written; operating_root.secure is encrypted.
+        assert!(!temp_dir.path().join("seed_phrase.secure").exists());
+        let root_file = temp_dir.path().join("operating_root.secure");
+        assert!(root_file.exists());
 
-        let raw_contents = fs::read_to_string(&seed_phrase_file).await.unwrap();
+        let raw_contents = fs::read_to_string(&root_file).await.unwrap();
         assert!(raw_contents.contains("salt"));
         assert!(raw_contents.contains("nonce"));
         assert!(raw_contents.contains("ciphertext"));
-        // Should not contain the actual seed phrase words
         assert!(!raw_contents.contains(&seed_phrase.as_phrase()));
     }
 
@@ -1040,10 +1107,10 @@ mod tests {
         let identity_config = IdentityConfig {
             storage_path: temp_dir.path().to_path_buf(),
         };
-        let (identity, seed_phrase) = Identity::create_new(identity_config).await.unwrap();
+        let (identity, _seed_phrase) = Identity::create_new(identity_config).await.unwrap();
 
         storage
-            .save_identity(&identity, &seed_phrase)
+            .save_identity(&identity)
             .await
             .unwrap();
 
@@ -1079,7 +1146,24 @@ mod tests {
 
         let (identity, _seed_phrase) =
             Identity::create_new(IdentityConfig { storage_path: dir.clone() }).await.unwrap();
-        storage.save_identity_trusted(&identity, None).await.unwrap();
+        let dev_key = x0k_crypto::SigningKey::from_bytes(&[0x42; 32]);
+        let dev_pub = dev_key.verifying_key().to_bytes();
+        let cert = x0k_identity_types::device_cert::DeviceCertificate::issue(
+            identity.require_operating_root().unwrap(),
+            dev_pub,
+            x0k_identity_types::device_cert::device_id_of(&dev_pub),
+            x0k_identity_types::device_cert::DeviceClassCode::Workstation,
+            x0k_identity_types::Timestamp::from(1_000),
+        );
+        let device_identity = Identity::from_device_credential(
+            identity.did().clone(),
+            dev_key,
+            cert,
+            identity.lineage(),
+            identity.iroh_secret_key().clone(),
+            dir.clone(),
+        );
+        storage.save_identity_trusted(&device_identity, None).await.unwrap();
         assert_eq!(mode_of(&dir.join("trusted")), 0o700);
     }
 
@@ -1242,5 +1326,42 @@ mod tests {
             let expected = format!("refused={}", account.join(".0k/identity").display());
             assert!(stdout.contains(&expected), "{spelling}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    /// Row 48 (R1): FIDO2 storage persists the FIDO2-wrapped operating root and
+    /// iroh key, never `fido2/seed_phrase.secure`, and reopens cleanly.
+    #[cfg(feature = "fido2")]
+    #[tokio::test]
+    async fn row48_save_identity_fido2_persists_no_seed_phrase() {
+        let temp_dir = TempDir::new().unwrap();
+        let (identity, _seed_phrase) = Identity::create_new(IdentityConfig {
+            storage_path: temp_dir.path().to_path_buf(),
+        })
+        .await
+        .unwrap();
+        let storage = IdentityStorage::new(temp_dir.path()).await.unwrap();
+        let fido2_key = [0x33u8; 32];
+        storage.save_identity_fido2(&identity, &fido2_key).await.unwrap();
+
+        let fido2_files: Vec<String> = std::fs::read_dir(temp_dir.path().join("fido2"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !fido2_files.iter().any(|name| name.contains("seed_phrase")),
+            "row 48 (R1): save_identity_fido2 must not write any seed_phrase file, found {fido2_files:?}"
+        );
+        assert!(
+            fido2_files.iter().any(|name| name.contains("operating_root")),
+            "expected operating_root file in fido2/, found {fido2_files:?}"
+        );
+        let reopened = storage
+            .load_identity_fido2(&fido2_key)
+            .await
+            .unwrap()
+            .expect("FIDO2 identity must reopen without seed_phrase.secure");
+        assert_eq!(reopened.did(), identity.did());
+        assert_eq!(reopened.root_pin(), identity.root_pin());
+        assert!(reopened.holds_operating_root());
     }
 }

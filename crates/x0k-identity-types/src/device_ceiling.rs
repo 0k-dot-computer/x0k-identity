@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use crate::Timestamp;
 
 use super::device_cert::{DeviceCertificate, DeviceClassCode, DeviceRegistry, DeviceRole, DEVICE_ID_LEN};
@@ -127,11 +127,23 @@ pub struct OwnerCertificate<'a> {
 }
 
 /// Who signed an [`OwnerCertificate`], and so what its stored bytes are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 enum Signed<'a> {
     OperatingRoot(&'a DeviceCertificate),
     #[cfg(feature = "credentials")]
     ByCredential(&'a CredentialDeviceAct),
+}
+
+impl PartialEq for Signed<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::OperatingRoot(a), Self::OperatingRoot(b)) => a == b,
+            #[cfg(feature = "credentials")]
+            (Self::ByCredential(a), Self::ByCredential(b)) => a.body == b.body,
+            #[cfg(feature = "credentials")]
+            _ => false,
+        }
+    }
 }
 
 impl<'a> From<&'a DeviceCertificate> for OwnerCertificate<'a> {
@@ -179,12 +191,37 @@ impl<'a> OwnerCertificate<'a> {
     }
 }
 
-/// The name a ceiling gives the certificate it caps: the BLAKE3 hash of the
-/// certificate's stored bytes, its signer and signature among them, so a
-/// reissue over the same key and class is another certificate, and a
-/// credential's certificate is never the operating root's.
+/// Domain separator for a credential-signed certificate's signature-invariant
+/// digest, keeping it distinct from an operating-root `DeviceCertificate`'s
+/// digest (`x0k-device-cert:v1`).
+#[cfg(feature = "credentials")]
+pub const CREDENTIAL_CERT_DIGEST_DOMAIN: &[u8] = b"x0k-credential-cert-digest:v1\0";
+
+/// The name a ceiling gives the certificate it caps:
+/// - for an operating-root `DeviceCertificate` (Ed25519), the BLAKE3 hash of
+///   its stored bytes;
+/// - for a credential-signed `CredentialDeviceAct`, the domain-separated
+///   BLAKE3 hash of its unsigned body (`act.body.encode()`), never the ECDSA
+///   assertion or countersignature bytes, so a capped device republishing with
+///   `s -> n - s` or non-minimal DER cannot change its digest or lift its cap,
+///   while a fresh reissue carries a distinct `request_id` / body and digest.
 pub fn certificate_digest<'a>(certificate: impl Into<OwnerCertificate<'a>>) -> [u8; 32] {
-    *blake3::hash(&certificate.into().encode()).as_bytes()
+    let certificate = certificate.into();
+    match certificate.signed {
+        Signed::OperatingRoot(cert) => *blake3::hash(&cert.encode()).as_bytes(),
+        #[cfg(feature = "credentials")]
+        Signed::ByCredential(act) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(CREDENTIAL_CERT_DIGEST_DOMAIN);
+            hasher.update(&act.body.encode());
+            *hasher.finalize().as_bytes()
+        }
+    }
+}
+
+#[cfg(feature = "credentials")]
+fn legacy_credential_certificate_digest(act: &CredentialDeviceAct) -> [u8; 32] {
+    *blake3::hash(&act.encode()).as_bytes()
 }
 
 /// Domain separator for a ceiling's signed bytes, distinct from a
@@ -268,7 +305,7 @@ impl DeviceCeiling {
             return false;
         };
         let message = ceiling_signing_bytes(self.device_key, self.certificate, self.class, self.signed_at);
-        key.verify(&message, &Signature::from_bytes(&self.signature)).is_ok()
+        key.verify_strict(&message, &Signature::from_bytes(&self.signature)).is_ok()
     }
 
     /// The payload bytes this ceiling is stored as.
@@ -343,9 +380,33 @@ impl DeviceClasses {
     /// certificate is read the same way.
     pub fn standing<'a>(&self, certificate: impl Into<OwnerCertificate<'a>>) -> ClassStanding {
         let certificate = certificate.into();
-        self.caps
-            .get(&certificate_digest(certificate))
+        if self.caps.is_empty() {
+            return ClassStanding::of(certificate.class);
+        }
+        let mut digests = std::collections::BTreeSet::new();
+        digests.insert(certificate_digest(certificate));
+        #[cfg(feature = "credentials")]
+        if let Signed::ByCredential(act) = certificate.signed {
+            // Bind ceilings already issued under the legacy raw-bytes digest
+            // (for this copy, any standing copy of the same `act_id` seen in
+            // the registry, and canonical low-S/high-S ECDSA twins in case the
+            // original copy was overwritten on the spine).
+            digests.insert(legacy_credential_certificate_digest(act));
+            if let Some(observed) = self.registry.credential_legacy_digests(&act.act_id()) {
+                digests.extend(observed.iter().copied());
+            }
+            for twin_assertion in act.assertion.ecdsa_canonical_twins() {
+                let twin = CredentialDeviceAct {
+                    body: act.body.clone(),
+                    assertion: twin_assertion,
+                    countersignature: act.countersignature,
+                };
+                digests.insert(legacy_credential_certificate_digest(&twin));
+            }
+        }
+        digests
             .into_iter()
+            .filter_map(|digest| self.caps.get(&digest))
             .flatten()
             .filter(|(_, signed_at)| *signed_at >= certificate.issued_at)
             .fold(ClassStanding::of(certificate.class), |standing, (cap, _)| standing.capped_by(*cap))
@@ -690,6 +751,378 @@ mod tests {
             assert_eq!(classes.standing_of(&joiner).map(|standing| standing.class()), Some(Ephemeral));
         }
         assert_eq!(classes.class_of(&public(&OTHER)), None, "and its admitter is no device of the owner's by that alone");
+    }
+
+    /// Security 927 HIGH-A (A3 red-first): a capped credential-certified device
+    /// republishing its certificate with `s -> n - s` (high-S twin) MUST NOT
+    /// lift its DeviceCeiling cap (neither a newly issued ceiling nor an
+    /// already-issued legacy raw-bytes ceiling).
+    #[cfg(feature = "credentials")]
+    #[test]
+    fn a_capped_credential_device_cannot_lift_its_ceiling_by_ecdsa_high_s_republication() {
+        use crate::credential_fact::{
+            Approver, CredentialAlgorithm, CredentialBody, CredentialChange, CredentialFact,
+            CredentialKind, UserCredential,
+        };
+        use crate::device_cert_credential::{CredentialDeviceAct, DeviceActBody, DeviceChange};
+        use p256::ecdsa::signature::Signer as _;
+        use sha2::{Digest, Sha256};
+        use x0k_user_credential::{CredentialAssertion, GenesisDid};
+
+        let root_sk = key(&ROOT);
+        let macbook_sk = key(&OTHER);
+        let fido_sk = p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap();
+        let fido_cred = UserCredential::new(
+            CredentialKind::Webauthn { rp_id: "x0k.test".to_string(), credential_id: vec![1, 2, 3, 4], origins: vec!["https://x0k.test".to_string()] },
+            CredentialAlgorithm::Es256,
+            fido_sk.verifying_key().to_encoded_point(false).as_bytes(),
+        )
+        .unwrap();
+
+        let genesis = GenesisDid::Ed25519(public(&ROOT));
+        let reg_body = CredentialBody {
+            genesis_did: genesis,
+            change: CredentialChange::Register(fido_cred.clone()),
+            approver: Approver::OperatingRoot(public(&ROOT)),
+            request_id: [1u8; 32],
+            acting_node: public(&OTHER),
+            parents: Default::default(),
+            acts: Default::default(),
+        };
+        let reg = CredentialFact::signed_by_operating_root(reg_body, &root_sk);
+        let history = KeyHistory::genesis(KeyAnchor::legacy(public(&ROOT))).with_credentials(&[reg.clone()]);
+        let macbook_cert = certificate(&OTHER, Workstation, 1);
+
+        let body = DeviceActBody {
+            genesis_did: genesis,
+            credential: fido_cred.credential_ref(),
+            request_id: [2u8; 32],
+            acting_node: public(&OTHER),
+            frontier: [reg.id()].into_iter().collect(),
+            change: DeviceChange::Certify {
+                device_key: public(&DEVICE),
+                device_id: device_id_of(&public(&DEVICE)),
+                class: Workstation,
+                issued_at: Timestamp::from(2),
+                role: None,
+                node: None,
+            },
+        };
+        let mut auth_data = Sha256::digest(b"x0k.test").to_vec();
+        auth_data.push(0x05); // UP | UV flags
+        auth_data.extend_from_slice(&1u32.to_be_bytes());
+        let mut signed_msg = auth_data.clone();
+        signed_msg.extend_from_slice(&Sha256::digest(body.challenge().encode()));
+        let raw_sig: p256::ecdsa::Signature = fido_sk.sign(&signed_msg);
+        let low_sig = raw_sig.normalize_s().unwrap_or(raw_sig);
+        let (r, s) = low_sig.split_scalars();
+        let high_sig = p256::ecdsa::Signature::from_scalars(*r, -*s).unwrap();
+        assert!(low_sig.normalize_s().is_none());
+        assert!(high_sig.normalize_s().is_some());
+
+        let cert_low = CredentialDeviceAct::countersigned(
+            body.clone(),
+            CredentialAssertion::Ctap2 {
+                authenticator_data: auth_data.clone(),
+                signature: low_sig.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        let cert_high = CredentialDeviceAct::countersigned(
+            body,
+            CredentialAssertion::Ctap2 {
+                authenticator_data: auth_data,
+                signature: high_sig.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        assert_eq!(cert_low.act_id(), cert_high.act_id());
+        assert!(cert_high.encode() > cert_low.encode(), "high-S adds 0x00 sign byte and sorts higher");
+
+        let owner_cert_low = OwnerCertificate::by_credential(&cert_low).unwrap();
+        let cap = DeviceCeiling::issue(&macbook_sk, owner_cert_low, Handheld, Timestamp::from(5));
+
+        // Positive control: cert_low alone stands as Workstation and is capped to Handheld.
+        let reg_only_low = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone())],
+        );
+        assert_eq!(DeviceClasses::fold(&reg_only_low, &[]).class_of(&public(&DEVICE)), Some(Workstation));
+        assert_eq!(DeviceClasses::fold(&reg_only_low, &[cap.clone()]).class_of(&public(&DEVICE)), Some(Handheld));
+
+        // 1. Both copies present in either order -> cap MUST still hold!
+        for facts in [
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone()), DeviceFact::ByCredential(cert_high.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone()), DeviceFact::ByCredential(cert_low.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone())],
+        ] {
+            let reg_folded = DeviceRegistry::fold(&history, &facts);
+            let classes = DeviceClasses::fold(&reg_folded, &[cap.clone()]);
+            assert_eq!(
+                classes.class_of(&public(&DEVICE)),
+                Some(Handheld),
+                "republishing high-S ECDSA twin MUST NOT lift DeviceCeiling cap"
+            );
+            assert!(classes.standing_of(&public(&DEVICE)).unwrap().is_capped());
+        }
+
+        // 2. Non-minimal DER encodings (both long-form outer SEQUENCE length
+        //    `0x30 0x81 <len>` AND redundant leading `0x00` on the `r` INTEGER):
+        //    neither passes `stands()` (rejected by strict DER), republishing
+        //    either alongside `cert_low` MUST NOT lift the cap, and direct
+        //    `standing()`/`certificate_digest()` is invariant to the assertion bytes.
+        let low_der = low_sig.to_der().as_bytes().to_vec();
+        let mut long_form_der = vec![0x30, 0x81, low_der[1]];
+        long_form_der.extend_from_slice(&low_der[2..]);
+        let mut extra_zero_der = vec![0x30, low_der[1] + 1, 0x02, low_der[3] + 1, 0x00];
+        extra_zero_der.extend_from_slice(&low_der[4..]);
+        let auth_bytes = match &cert_low.assertion {
+            CredentialAssertion::Ctap2 { authenticator_data, .. } => authenticator_data.clone(),
+            _ => unreachable!(),
+        };
+        let cert_nonmin = CredentialDeviceAct::countersigned(
+            cert_low.body.clone(),
+            CredentialAssertion::Ctap2 { authenticator_data: auth_bytes.clone(), signature: long_form_der },
+            &macbook_sk,
+        );
+        let cert_extra_zero = CredentialDeviceAct::countersigned(
+            cert_low.body.clone(),
+            CredentialAssertion::Ctap2 { authenticator_data: auth_bytes, signature: extra_zero_der },
+            &macbook_sk,
+        );
+        for bad_cert in [&cert_nonmin, &cert_extra_zero] {
+            assert!(!bad_cert.stands(&history), "non-minimal DER copy must not pass stands()");
+            let reg_with_bad = DeviceRegistry::fold(
+                &history,
+                &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone()), DeviceFact::ByCredential(bad_cert.clone())],
+            );
+            let classes_bad = DeviceClasses::fold(&reg_with_bad, &[cap.clone()]);
+            assert_eq!(classes_bad.class_of(&public(&DEVICE)), Some(Handheld));
+            assert_eq!(
+                classes_bad.capped(OwnerCertificate::by_credential(bad_cert).unwrap()),
+                Handheld,
+                "non-minimal DER copy MUST share the same signature-invariant digest and keep the cap"
+            );
+        }
+        // 3. A1 backward-compatibility: a ceiling ALREADY issued under the old
+        //    raw-bytes digest (`blake3::hash(&cert_low.encode())`) MUST STILL
+        //    bind under cert_low alone, [cert_low, cert_high], [cert_high, cert_low],
+        //    [cert_high] alone (even if cert_low was overwritten!), and [cert_low, cert_nonmin].
+        let legacy_digest = *blake3::hash(&cert_low.encode()).as_bytes();
+        assert_ne!(legacy_digest, certificate_digest(owner_cert_low));
+        let legacy_msg = ceiling_signing_bytes(public(&DEVICE), legacy_digest, Handheld, Timestamp::from(5));
+        let legacy_cap = DeviceCeiling {
+            signer_key: public(&OTHER),
+            device_key: public(&DEVICE),
+            certificate: legacy_digest,
+            class: Handheld,
+            signed_at: Timestamp::from(5),
+            signature: macbook_sk.sign(&legacy_msg).to_bytes(),
+        };
+        assert!(legacy_cap.verify_signature());
+        for facts in [
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone()), DeviceFact::ByCredential(cert_high.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone()), DeviceFact::ByCredential(cert_low.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone())],
+            vec![DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone()), DeviceFact::ByCredential(cert_nonmin.clone())],
+        ] {
+            let reg_legacy = DeviceRegistry::fold(&history, &facts);
+            let classes_legacy = DeviceClasses::fold(&reg_legacy, &[legacy_cap.clone()]);
+            assert_eq!(
+                classes_legacy.class_of(&public(&DEVICE)),
+                Some(Handheld),
+                "already-issued legacy ceiling MUST still bind after high-S or non-minimal DER republication"
+            );
+        }
+
+        // 3b. Reverse legacy-ceiling direction: hardware token legitimately emitted
+        //     high-S (`cert_high`), capped under old raw-bytes digest, then republished
+        //     as low-S (`cert_low`) alone -> cap MUST still bind!
+        let legacy_high_digest = *blake3::hash(&cert_high.encode()).as_bytes();
+        let legacy_high_msg = ceiling_signing_bytes(public(&DEVICE), legacy_high_digest, Handheld, Timestamp::from(5));
+        let legacy_high_cap = DeviceCeiling {
+            signer_key: public(&OTHER),
+            device_key: public(&DEVICE),
+            certificate: legacy_high_digest,
+            class: Handheld,
+            signed_at: Timestamp::from(5),
+            signature: macbook_sk.sign(&legacy_high_msg).to_bytes(),
+        };
+        let classes_rev_legacy = DeviceClasses::fold(&reg_only_low, &[legacy_high_cap]);
+        assert_eq!(
+            classes_rev_legacy.class_of(&public(&DEVICE)),
+            Some(Handheld),
+            "legacy ceiling issued on high-S hardware cert MUST still bind when only low-S twin is held"
+        );
+
+        // 4. A2 equality and substitutability: [low], [low, high], [high, low],
+        //    and [high] all fold to EQUAL registries and EQUAL OwnerCertificates.
+        let reg_lh = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_low.clone()), DeviceFact::ByCredential(cert_high.clone())],
+        );
+        let reg_hl = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone()), DeviceFact::ByCredential(cert_low.clone())],
+        );
+        let reg_only_high = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_high.clone())],
+        );
+        assert_eq!(reg_only_low, reg_lh, "adding high-S copy of same act_id must yield equal registry");
+        assert_eq!(reg_lh, reg_hl, "DeviceRegistry::fold must be order-insensitive on malleated copies");
+        assert_eq!(reg_only_low, reg_only_high, "low-S and high-S copies of same act_id are the same act");
+        let classes_lh = DeviceClasses::fold(&reg_lh, &[cap.clone()]);
+        let classes_hl = DeviceClasses::fold(&reg_hl, &[cap.clone()]);
+        assert_eq!(classes_lh.certificate_of(&public(&DEVICE)), classes_hl.certificate_of(&public(&DEVICE)));
+        assert_eq!(
+            certificate_digest(OwnerCertificate::by_credential(&cert_low).unwrap()),
+            certificate_digest(OwnerCertificate::by_credential(&cert_high).unwrap()),
+        );
+        assert_eq!(
+            certificate_digest(OwnerCertificate::by_credential(&cert_low).unwrap()),
+            certificate_digest(OwnerCertificate::by_credential(&cert_nonmin).unwrap()),
+        );
+        assert_eq!(
+            certificate_digest(OwnerCertificate::by_credential(&cert_low).unwrap()),
+            certificate_digest(OwnerCertificate::by_credential(&cert_extra_zero).unwrap()),
+        );
+
+        // 4b. standing_at_accept / class_at_accept with a capped credential cert
+        //     and an older presented operating-root cert stays capped under both orders.
+        let older_presented = certificate(&DEVICE, Workstation, 1);
+        assert_eq!(classes_lh.class_at_accept(&older_presented, &public(&DEVICE)), Handheld);
+        assert_eq!(classes_hl.class_at_accept(&older_presented, &public(&DEVICE)), Handheld);
+        assert!(classes_lh.standing_at_accept(&older_presented, &public(&DEVICE)).is_capped());
+
+        // 4c. WebAuthn (with client_data_json) high-S twin also preserves both new and legacy caps.
+        let web_body = DeviceActBody {
+            request_id: [3u8; 32],
+            ..cert_low.body.clone()
+        };
+        use base64ct::Encoding as _;
+        let web_ch_hash: [u8; 32] = Sha256::digest(web_body.challenge().encode()).into();
+        let web_client_data = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://x0k.test\"}}",
+            base64ct::Base64UrlUnpadded::encode_string(&web_ch_hash)
+        )
+        .into_bytes();
+        let mut web_auth = Sha256::digest(b"x0k.test").to_vec();
+        web_auth.push(0x05);
+        web_auth.extend_from_slice(&3u32.to_be_bytes());
+        let mut web_msg = web_auth.clone();
+        web_msg.extend_from_slice(&Sha256::digest(&web_client_data));
+        let web_raw: p256::ecdsa::Signature = fido_sk.sign(&web_msg);
+        let web_low = web_raw.normalize_s().unwrap_or(web_raw);
+        let (wr, ws) = web_low.split_scalars();
+        let web_high = p256::ecdsa::Signature::from_scalars(*wr, -*ws).unwrap();
+        let cert_web_low = CredentialDeviceAct::countersigned(
+            web_body.clone(),
+            CredentialAssertion::Webauthn {
+                authenticator_data: web_auth.clone(),
+                client_data_json: web_client_data.clone(),
+                signature: web_low.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        let cert_web_high = CredentialDeviceAct::countersigned(
+            web_body.clone(),
+            CredentialAssertion::Webauthn {
+                authenticator_data: web_auth,
+                client_data_json: web_client_data.clone(),
+                signature: web_high.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        // 4d. Two distinct standing assertions for the same act_id (different
+        //     sign_count -> distinct valid (r, s), unlinkable by canonical twins):
+        //     a legacy ceiling keyed on the second copy still binds when both
+        //     copies are on the spine because legacy_digests records every standing copy.
+        let mut web_auth_sc4 = Sha256::digest(b"x0k.test").to_vec();
+        web_auth_sc4.push(0x05);
+        web_auth_sc4.extend_from_slice(&4u32.to_be_bytes());
+        let mut web_msg_sc4 = web_auth_sc4.clone();
+        web_msg_sc4.extend_from_slice(&Sha256::digest(&web_client_data));
+        let web_sig_sc4: p256::ecdsa::Signature = fido_sk.sign(&web_msg_sc4);
+        let cert_web_sc4 = CredentialDeviceAct::countersigned(
+            web_body,
+            CredentialAssertion::Webauthn {
+                authenticator_data: web_auth_sc4,
+                client_data_json: web_client_data,
+                signature: web_sig_sc4.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        assert!(cert_web_sc4.stands(&history));
+        let sc4_legacy_digest = *blake3::hash(&cert_web_sc4.encode()).as_bytes();
+        let sc4_legacy_msg = ceiling_signing_bytes(public(&DEVICE), sc4_legacy_digest, Handheld, Timestamp::from(5));
+        let sc4_legacy_cap = DeviceCeiling {
+            signer_key: public(&OTHER),
+            device_key: public(&DEVICE),
+            certificate: sc4_legacy_digest,
+            class: Handheld,
+            signed_at: Timestamp::from(5),
+            signature: macbook_sk.sign(&sc4_legacy_msg).to_bytes(),
+        };
+        let web_both_reg = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_web_low.clone()), DeviceFact::ByCredential(cert_web_sc4)],
+        );
+        assert_eq!(
+            DeviceClasses::fold(&web_both_reg, &[sc4_legacy_cap]).class_of(&public(&DEVICE)),
+            Some(Handheld),
+            "legacy ceiling on a second standing copy of the same act_id MUST bind via legacy_digests"
+        );
+        let web_cap = DeviceCeiling::issue(&macbook_sk, OwnerCertificate::by_credential(&cert_web_low).unwrap(), Handheld, Timestamp::from(5));
+        let web_reg = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert.clone()), DeviceFact::ByCredential(cert_web_high.clone())],
+        );
+        assert_eq!(DeviceClasses::fold(&web_reg, &[web_cap]).class_of(&public(&DEVICE)), Some(Handheld));
+        let web_legacy_digest = *blake3::hash(&cert_web_low.encode()).as_bytes();
+        let web_legacy_msg = ceiling_signing_bytes(public(&DEVICE), web_legacy_digest, Handheld, Timestamp::from(5));
+        let web_legacy_cap = DeviceCeiling {
+            signer_key: public(&OTHER),
+            device_key: public(&DEVICE),
+            certificate: web_legacy_digest,
+            class: Handheld,
+            signed_at: Timestamp::from(5),
+            signature: macbook_sk.sign(&web_legacy_msg).to_bytes(),
+        };
+        assert_eq!(DeviceClasses::fold(&web_reg, &[web_legacy_cap]).class_of(&public(&DEVICE)), Some(Handheld));
+
+        // 5. Fresh reissue (distinct request_id & issued_at) gets a distinct digest
+        //    and is NOT capped by the old certificate's ceiling.
+        let mut reissue_body = cert_low.body.clone();
+        reissue_body.request_id = [9u8; 32];
+        if let DeviceChange::Certify { ref mut issued_at, .. } = reissue_body.change {
+            *issued_at = Timestamp::from(10);
+        }
+        let mut reissue_auth = Sha256::digest(b"x0k.test").to_vec();
+        reissue_auth.push(0x05);
+        reissue_auth.extend_from_slice(&2u32.to_be_bytes());
+        let mut reissue_msg = reissue_auth.clone();
+        reissue_msg.extend_from_slice(&Sha256::digest(reissue_body.challenge().encode()));
+        let reissue_sig: p256::ecdsa::Signature = fido_sk.sign(&reissue_msg);
+        let cert_reissue = CredentialDeviceAct::countersigned(
+            reissue_body,
+            CredentialAssertion::Ctap2 {
+                authenticator_data: reissue_auth,
+                signature: reissue_sig.to_der().as_bytes().to_vec(),
+            },
+            &macbook_sk,
+        );
+        assert_ne!(
+            certificate_digest(OwnerCertificate::by_credential(&cert_reissue).unwrap()),
+            certificate_digest(owner_cert_low),
+        );
+        let reg_reissue = DeviceRegistry::fold(
+            &history,
+            &[DeviceFact::Certified(macbook_cert), DeviceFact::ByCredential(cert_low), DeviceFact::ByCredential(cert_reissue)],
+        );
+        let classes_reissue = DeviceClasses::fold(&reg_reissue, &[legacy_cap]);
+        assert_eq!(classes_reissue.class_of(&public(&DEVICE)), Some(Workstation));
     }
 
     #[test]

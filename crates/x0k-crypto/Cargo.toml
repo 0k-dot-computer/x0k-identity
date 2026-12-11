@@ -1,6 +1,6 @@
 [package]
 name = "x0k-crypto"
-version = "0.2.1"
+version = "0.3.0"
 edition = { workspace = true }
 license = "MIT"
 description = "BIP39 key hierarchy, post-quantum signature/KEM suites, and encrypted key storage for x0k"
@@ -15,14 +15,14 @@ name = "x0k_crypto"
 # identity, session, trust-mesh and daemon code depend on directly.
 [dependencies]
 # Canonical type definitions (NodeId, Did, CryptoSignature, SignatureAlgorithm)
-x0k-identity-types = { path = "../x0k-identity-types", default-features = false , version = "0.2.1" }
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false , version = "0.3.0" }
 
 # Identity / signing
 bip39 = { version = "2.0", features = ["zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["serde"] }
 # Post-quantum and interim stronger signature suites for in-protocol crypto upgrades (architecture:identity §7)
-fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768", "default-rng"] }
-fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-128s", "default-rng"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
@@ -46,7 +46,7 @@ hkdf = "0.12"
 sha2 = "0.10"
 
 # FIDO2 hardware-key-derived secure storage (feature-gated)
-x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.2.1" }
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.3.0" }
 
 # Serialization / errors / async
 serde = { workspace = true }

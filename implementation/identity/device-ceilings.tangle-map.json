@@ -1,6 +1,6 @@
 {
   "source": "implementation/identity/device-ceilings.md",
-  "source_hash": "3065a70bd5f6f1f2",
+  "source_hash": "8383e581c42022b7",
   "pipelines": [
     {
       "kind": "identity-tangle",
@@ -9,7 +9,7 @@
       "outputs": [
         {
           "path": "crates/x0k-identity-types/src/device_ceiling.rs",
-          "hash": "1b75dfdf9e820113"
+          "hash": "946c930c1447c883"
         }
       ]
     }

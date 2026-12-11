@@ -281,9 +281,9 @@ impl Identity {
             config.storage_path.clone(),
         );
 
-        // Save to storage
+        // Save to storage (wrapped operating root + iroh key; no phrase persisted)
         let storage = crate::storage::IdentityStorage::new(&config.storage_path).await?;
-        storage.save_identity(&identity, &seed_phrase).await?;
+        storage.save_identity(&identity).await?;
 
         debug!(
             did = %did,
@@ -326,9 +326,9 @@ impl Identity {
             config.storage_path.clone(),
         );
 
-        // Save to storage
+        // Save to storage (wrapped operating root + iroh key; no phrase persisted)
         let storage = crate::storage::IdentityStorage::new(&config.storage_path).await?;
-        storage.save_identity(&identity, seed_phrase).await?;
+        storage.save_identity(&identity).await?;
 
         debug!("Recovered identity with DID: {}", did);
         Ok(identity)
@@ -634,6 +634,7 @@ impl Identity {
         let rotation_root = x0k_crypto::rotation_root(seed);
         let commitment = x0k_crypto::default_genesis_commitment(seed);
         Ok(x0k_identity_types::succession::RotationAnchorStatement::sign_v2(
+            // RAW_OPERATING_ROOT_OK: signs the v2 RotationAnchorStatement that anchors the rotation root itself
             self.require_operating_root()?,
             rotation_root.verifying_key().to_bytes(),
             commitment,
@@ -717,6 +718,18 @@ impl Identity {
     ///
     /// For the callers whose whole job needs the key, so the refusal reads the
     /// same everywhere instead of being spelled out per site.
+    /// Return the operating root only after verifying `history` holds no
+    /// unanchored candidate rotation root (`row 43`, security 896 T1).
+    ///
+    /// Every root-act signing site must use this checked accessor (or
+    /// `x0k::operating_root()`) instead of calling the raw accessor directly.
+    pub fn anchored_operating_root(&self, history: &KeyHistory) -> Result<&SigningKey> {
+        history.require_anchored()?;
+        // RAW_OPERATING_ROOT_OK: anchored choke-point; history.require_anchored() just passed above
+        self.require_operating_root()
+    }
+
+    // RAW_OPERATING_ROOT_OK: definition of the raw accessor guarded by raw-operating-root-use
     pub fn require_operating_root(&self) -> Result<&SigningKey> {
         self.operating_root().ok_or_else(|| {
             anyhow::anyhow!(
@@ -744,6 +757,7 @@ impl Identity {
     /// this returning an error on a device that holds only one.
     pub fn corpus_root(&self, corpus_id: &str) -> Result<SigningKey> {
         Ok(x0k_crypto::derive_corpus_root(
+            // RAW_OPERATING_ROOT_OK: deterministic local corpus-root derivation, not a root-act spine write
             self.require_operating_root()?,
             corpus_id,
         )?)
@@ -779,7 +793,26 @@ impl Identity {
         }
     }
 
-    /// Get the decrypted seed phrase using the provided password
+    /// Verify that `password` unlocks this identity's stored encrypted key
+    /// (`operating_root`, `device_key`, or legacy `seed_phrase`) and matches
+    /// this identity's DID.
+    pub async fn verify_password(&self, password: &str) -> Result<()> {
+        let storage =
+            crate::storage::IdentityStorage::new_with_password(&self.storage_path, password)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to open identity storage: {e}"))?;
+        let loaded = storage
+            .load_identity()
+            .await
+            .map_err(|e| anyhow::anyhow!("Password verification failed: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("Identity not found in storage"))?;
+        if loaded.did() != self.did() {
+            anyhow::bail!("Unlocked identity DID does not match active session");
+        }
+        Ok(())
+    }
+
+    /// Get the decrypted seed phrase using the provided password (legacy stores only)
     ///
     /// This method is primarily used for device pairing, where we need to
     /// transfer the seed phrase to a new device. Returns the phrase as

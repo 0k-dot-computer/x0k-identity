@@ -193,9 +193,15 @@ impl ApprovalKey {
             ));
         }
         let pk = self.public_key_bytes()?;
-        self.algorithm
+        let canonical = self
+            .algorithm
             .canonical_public_key(&pk)
             .map_err(|e| Fido2Error::InvalidApprovalKey(e.to_string()))?;
+        if canonical != pk {
+            return Err(Fido2Error::InvalidApprovalKey(
+                "public key is not in canonical form".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1859,6 +1865,32 @@ mod tests {
         let result = assert_root_act(&auth, &wrapped, &root_act(1), None);
         assert!(matches!(result, Err(Fido2Error::NotSecurityKey("password-wrapped"))), "{result:?}");
         assert!(auth.pins.borrow().is_empty());
+    }
+
+    #[test]
+    fn approval_key_validate_refuses_non_canonical_compressed_sec1_public_key() {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+        let vk = *sk.verifying_key();
+        let uncomp = vk.to_encoded_point(false).as_bytes().to_vec();
+        let comp = vk.to_encoded_point(true).as_bytes().to_vec();
+        let good = ApprovalKey {
+            version: APPROVAL_FORMAT_VERSION,
+            rp_id: APPROVAL_RP_ID.to_string(),
+            credential_id: hex::encode([0x11u8; 16]),
+            public_key: hex::encode(&uncomp),
+            algorithm: ApprovalAlgorithm::Es256,
+            aaguid: None,
+            registered_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        assert!(good.validate().is_ok(), "uncompressed P-256 ApprovalKey must validate");
+        let bad = ApprovalKey {
+            public_key: hex::encode(&comp),
+            ..good
+        };
+        assert!(
+            matches!(bad.validate(), Err(Fido2Error::InvalidApprovalKey(_))),
+            "compressed P-256 ApprovalKey must be refused by validate()"
+        );
     }
 
     /// Manual hardware check: makes a user credential on a plugged-in key and

@@ -8,8 +8,9 @@
 //! post-quantum, and hybrid signature suites.
 
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as Fips204KeyGen, SerDes as Fips204SerDes, Signer as Fips204Signer, Verifier as Fips204Verifier};
+use libcrux_ml_dsa::ml_dsa_65;
+use rand::rngs::OsRng;
+use rand::TryRngCore;
 use fips205::slh_dsa_sha2_128s;
 use fips205::traits::{KeyGen as Fips205KeyGen, SerDes as Fips205SerDes, Signer as Fips205Signer, Verifier as Fips205Verifier};
 use hkdf::Hkdf;
@@ -37,8 +38,8 @@ pub enum UpgradeSigningKey {
     Ed25519(Ed25519SigningKey),
     Es384(p384::ecdsa::SigningKey),
     MlDsa65 {
-        public: ml_dsa_65::PublicKey,
-        secret: ml_dsa_65::PrivateKey,
+        public: Box<[u8; ml_dsa_65::MLDSA65VerificationKey::len()]>,
+        secret: Box<Zeroizing<[u8; ml_dsa_65::MLDSA65SigningKey::len()]>>,
     },
     SlhDsaSha2_128s {
         public: slh_dsa_sha2_128s::PublicKey,
@@ -46,8 +47,8 @@ pub enum UpgradeSigningKey {
     },
     HybridEd25519MlDsa65 {
         ed25519: Ed25519SigningKey,
-        ml_dsa_public: ml_dsa_65::PublicKey,
-        ml_dsa_secret: ml_dsa_65::PrivateKey,
+        ml_dsa_public: Box<[u8; ml_dsa_65::MLDSA65VerificationKey::len()]>,
+        ml_dsa_secret: Box<Zeroizing<[u8; ml_dsa_65::MLDSA65SigningKey::len()]>>,
     },
 }
 
@@ -81,16 +82,16 @@ impl UpgradeSigningKey {
             },
             Self::MlDsa65 { public, .. } => TaggedPublicKey {
                 suite: SignatureSuite::MlDsa65,
-                bytes: public.clone().into_bytes().to_vec(),
+                bytes: public.as_slice().to_vec(),
             },
             Self::SlhDsaSha2_128s { public, .. } => TaggedPublicKey {
                 suite: SignatureSuite::SlhDsaSha2_128s,
                 bytes: public.clone().into_bytes().to_vec(),
             },
             Self::HybridEd25519MlDsa65 { ed25519, ml_dsa_public, .. } => {
-                let mut bytes = Vec::with_capacity(32 + ml_dsa_65::PK_LEN);
+                let mut bytes = Vec::with_capacity(32 + ml_dsa_65::MLDSA65VerificationKey::len());
                 bytes.extend_from_slice(&ed25519.verifying_key().to_bytes());
-                bytes.extend_from_slice(&ml_dsa_public.clone().into_bytes());
+                bytes.extend_from_slice(ml_dsa_public.as_slice());
                 TaggedPublicKey { suite: SignatureSuite::HybridEd25519MlDsa65, bytes }
             }
         }
@@ -107,15 +108,25 @@ impl UpgradeSigningKey {
             Self::Ed25519(sk) => Ok(TaggedSignature::ed25519(sk.sign(message).to_bytes())),
             Self::Es384(sk) => {
                 use p384::ecdsa::signature::Signer as _;
-                let sig: p384::ecdsa::DerSignature = sk.sign(message);
+                let sig: p384::ecdsa::Signature = sk.sign(message);
+                let low_s = sig.normalize_s().unwrap_or(sig);
                 Ok(TaggedSignature {
                     suite: SignatureSuite::Es384,
-                    bytes: sig.as_bytes().to_vec(),
+                    bytes: low_s.to_der().as_bytes().to_vec(),
                 })
             }
             Self::MlDsa65 { secret, .. } => {
-                let sig = secret.try_sign(message, &[]).map_err(|reason| {
-                    UpgradeKeyError::SigningFailed { suite: SignatureSuite::MlDsa65, reason }
+                let mut rnd = Zeroizing::new([0u8; 32]);
+                OsRng.try_fill_bytes(&mut *rnd).map_err(|_| UpgradeKeyError::SigningFailed {
+                    suite: SignatureSuite::MlDsa65,
+                    reason: "OS RNG failed for hedged ML-DSA-65 signing",
+                })?;
+                let mut sig = [0u8; ml_dsa_65::MLDSA65Signature::len()];
+                ml_dsa_65::portable::sign_mut(&**secret, message, &[], *rnd, &mut sig).map_err(|_| {
+                    UpgradeKeyError::SigningFailed {
+                        suite: SignatureSuite::MlDsa65,
+                        reason: "libcrux ML-DSA-65 signing failed",
+                    }
                 })?;
                 Ok(TaggedSignature {
                     suite: SignatureSuite::MlDsa65,
@@ -133,13 +144,19 @@ impl UpgradeSigningKey {
             }
             Self::HybridEd25519MlDsa65 { ed25519, ml_dsa_secret, .. } => {
                 let ed_sig = ed25519.sign(message).to_bytes();
-                let pq_sig = ml_dsa_secret.try_sign(message, &[]).map_err(|reason| {
+                let mut rnd = Zeroizing::new([0u8; 32]);
+                OsRng.try_fill_bytes(&mut *rnd).map_err(|_| UpgradeKeyError::SigningFailed {
+                    suite: SignatureSuite::HybridEd25519MlDsa65,
+                    reason: "OS RNG failed for hedged ML-DSA-65 signing",
+                })?;
+                let mut pq_sig = [0u8; ml_dsa_65::MLDSA65Signature::len()];
+                ml_dsa_65::portable::sign_mut(&**ml_dsa_secret, message, &[], *rnd, &mut pq_sig).map_err(|_| {
                     UpgradeKeyError::SigningFailed {
                         suite: SignatureSuite::HybridEd25519MlDsa65,
-                        reason,
+                        reason: "libcrux ML-DSA-65 signing failed",
                     }
                 })?;
-                let mut bytes = Vec::with_capacity(64 + ml_dsa_65::SIG_LEN);
+                let mut bytes = Vec::with_capacity(64 + ml_dsa_65::MLDSA65Signature::len());
                 bytes.extend_from_slice(&ed_sig);
                 bytes.extend_from_slice(&pq_sig);
                 Ok(TaggedSignature { suite: SignatureSuite::HybridEd25519MlDsa65, bytes })
@@ -231,7 +248,9 @@ fn derive_in_role(
         }
         SignatureSuite::MlDsa65 => {
             let xi = expand_fixed::<32>(&*gen_seed, &role.info("ml-dsa-65"));
-            let (public, secret) = ml_dsa_65::KG::keygen_from_seed(&xi);
+            let mut secret = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+            let mut public = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+            ml_dsa_65::portable::generate_key_pair_mut(*xi, &mut **secret, &mut *public);
             Ok(UpgradeSigningKey::MlDsa65 { public, secret })
         }
         SignatureSuite::SlhDsaSha2_128s => {
@@ -246,7 +265,9 @@ fn derive_in_role(
         SignatureSuite::HybridEd25519MlDsa65 => {
             let ed_bytes = expand_fixed::<32>(&*gen_seed, &role.info("hybrid-ed25519"));
             let pq_xi = expand_fixed::<32>(&*gen_seed, &role.info("hybrid-ml-dsa-65"));
-            let (ml_dsa_public, ml_dsa_secret) = ml_dsa_65::KG::keygen_from_seed(&pq_xi);
+            let mut ml_dsa_secret = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+            let mut ml_dsa_public = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+            ml_dsa_65::portable::generate_key_pair_mut(*pq_xi, &mut **ml_dsa_secret, &mut *ml_dsa_public);
             Ok(UpgradeSigningKey::HybridEd25519MlDsa65 {
                 ed25519: Ed25519SigningKey::from_bytes(&ed_bytes),
                 ml_dsa_public,
@@ -290,9 +311,24 @@ impl SuiteVerifier for CompositeSuiteVerifier {
                 let Ok(vk) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key.bytes) else {
                     return Ok(false);
                 };
-                let Ok(sig) = p256::ecdsa::DerSignature::from_bytes(&signature.bytes) else {
+                // Enforce canonical uncompressed SEC1 (0x04 || x || y) so a
+                // single ECDSA key cannot take multiple wire encodings in
+                // byte-hashed objects (commitments, delegations, upgrade facts).
+                if vk.to_encoded_point(false).as_bytes() != key.bytes.as_slice() {
+                    return Ok(false);
+                }
+                let Ok(sig) = p256::ecdsa::Signature::from_der(&signature.bytes) else {
                     return Ok(false);
                 };
+                // Refuse non-canonical DER encodings and high-S (s > n/2)
+                // signatures so signature-bearing objects hashed by wire bytes
+                // (e.g. SuiteDelegation::to_cid(), UpgradeHistory::fold) cannot
+                // be malleated into a second valid digest.
+                if sig.to_der().as_bytes() != signature.bytes.as_slice()
+                    || sig.normalize_s().is_some()
+                {
+                    return Ok(false);
+                }
                 Ok(vk.verify(message, &sig).is_ok())
             }
             SignatureSuite::Es384 => {
@@ -300,22 +336,33 @@ impl SuiteVerifier for CompositeSuiteVerifier {
                 let Ok(vk) = p384::ecdsa::VerifyingKey::from_sec1_bytes(&key.bytes) else {
                     return Ok(false);
                 };
-                let Ok(sig) = p384::ecdsa::DerSignature::from_bytes(&signature.bytes) else {
+                if vk.to_encoded_point(false).as_bytes() != key.bytes.as_slice() {
+                    return Ok(false);
+                }
+                let Ok(sig) = p384::ecdsa::Signature::from_der(&signature.bytes) else {
                     return Ok(false);
                 };
+                // Refuse non-canonical DER encodings and high-S (s > n/2)
+                // signatures so signature-bearing objects hashed by wire bytes
+                // (e.g. SuiteDelegation::to_cid(), UpgradeHistory::fold) cannot
+                // be malleated into a second valid digest.
+                if sig.to_der().as_bytes() != signature.bytes.as_slice()
+                    || sig.normalize_s().is_some()
+                {
+                    return Ok(false);
+                }
                 Ok(vk.verify(message, &sig).is_ok())
             }
             SignatureSuite::MlDsa65 => {
-                let Ok(pk_arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(key.bytes.as_slice()) else {
+                let Ok(pk_arr) = <[u8; ml_dsa_65::MLDSA65VerificationKey::len()]>::try_from(key.bytes.as_slice()) else {
                     return Ok(false);
                 };
-                let Ok(sig_arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(signature.bytes.as_slice()) else {
+                let Ok(sig_arr) = <[u8; ml_dsa_65::MLDSA65Signature::len()]>::try_from(signature.bytes.as_slice()) else {
                     return Ok(false);
                 };
-                let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-                    return Ok(false);
-                };
-                Ok(pk.verify(message, &sig_arr, &[]))
+                let vk = ml_dsa_65::MLDSA65VerificationKey::new(pk_arr);
+                let sig = ml_dsa_65::MLDSA65Signature::new(sig_arr);
+                Ok(ml_dsa_65::verify(&vk, message, &[], &sig).is_ok())
             }
             SignatureSuite::SlhDsaSha2_128s => {
                 let Ok(pk_arr) = <[u8; slh_dsa_sha2_128s::PK_LEN]>::try_from(key.bytes.as_slice()) else {
@@ -332,8 +379,8 @@ impl SuiteVerifier for CompositeSuiteVerifier {
                 Ok(pk.verify(message, &sig_arr, &[]))
             }
             SignatureSuite::HybridEd25519MlDsa65 => {
-                if key.bytes.len() != 32 + ml_dsa_65::PK_LEN
-                    || signature.bytes.len() != 64 + ml_dsa_65::SIG_LEN
+                if key.bytes.len() != 32 + ml_dsa_65::MLDSA65VerificationKey::len()
+                    || signature.bytes.len() != 64 + ml_dsa_65::MLDSA65Signature::len()
                 {
                     return Ok(false);
                 }
@@ -349,14 +396,13 @@ impl SuiteVerifier for CompositeSuiteVerifier {
                 {
                     return Ok(false);
                 }
-                let pq_pk_arr: [u8; ml_dsa_65::PK_LEN] =
+                let pq_pk_arr: [u8; ml_dsa_65::MLDSA65VerificationKey::len()] =
                     key.bytes[32..].try_into().expect("ML-DSA-65 pk len");
-                let pq_sig_arr: [u8; ml_dsa_65::SIG_LEN] =
+                let pq_sig_arr: [u8; ml_dsa_65::MLDSA65Signature::len()] =
                     signature.bytes[64..].try_into().expect("ML-DSA-65 sig len");
-                let Ok(pq_pk) = ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr) else {
-                    return Ok(false);
-                };
-                Ok(pq_pk.verify(message, &pq_sig_arr, &[]))
+                let pq_vk = ml_dsa_65::MLDSA65VerificationKey::new(pq_pk_arr);
+                let pq_sig = ml_dsa_65::MLDSA65Signature::new(pq_sig_arr);
+                Ok(ml_dsa_65::verify(&pq_vk, message, &[], &pq_sig).is_ok())
             }
             other => Err(UpgradeRefusal::UnsupportedSuite(other)),
         }
@@ -454,7 +500,7 @@ mod tests {
 
         // Pre-derive generation 1 (ML-DSA-65), generation 2 (ES384), generation 3 (Hybrid).
         let gen1_mldsa = derive_upgrade_key(&seed, 1, SignatureSuite::MlDsa65).unwrap();
-        assert_eq!(gen1_mldsa.public_key().bytes.len(), ml_dsa_65::PK_LEN);
+        assert_eq!(gen1_mldsa.public_key().bytes.len(), ml_dsa_65::MLDSA65VerificationKey::len());
         let commit_1 = gen1_mldsa.commitment(CommitmentHash::Sha256).unwrap();
 
         let gen2_es384 = derive_upgrade_key(&seed, 2, SignatureSuite::Es384).unwrap();
@@ -540,5 +586,223 @@ mod tests {
             verifier.verify(&unknown_key, msg, &unknown_sig),
             Err(UpgradeRefusal::UnsupportedSuite(SignatureSuite::Unknown(999)))
         );
+    }
+
+    /// Security 910 (red-first): CompositeSuiteVerifier MUST refuse high-S
+    /// (s > n/2) ECDSA signatures for both ES256 and ES384, and
+    /// UpgradeSigningKey::Es384 MUST always emit canonical low-S DER.
+    #[test]
+    fn ecdsa_high_s_malleated_signatures_are_refused_for_es256_and_es384() {
+        use p256::ecdsa::signature::Signer as _;
+        let verifier = CompositeSuiteVerifier;
+        let msg = b"x0k-ecdsa-low-s-malleability-check";
+
+        // --- ES256 (P-256) ---
+        let p256_sk = p256::ecdsa::SigningKey::from_slice(&[0x25u8; 32]).unwrap();
+        let p256_pk = TaggedPublicKey {
+            suite: SignatureSuite::Es256,
+            bytes: p256_sk.verifying_key().to_encoded_point(false).as_bytes().to_vec(),
+        };
+        let p256_raw: p256::ecdsa::Signature = p256_sk.sign(msg);
+        let p256_low = p256_raw.normalize_s().unwrap_or(p256_raw);
+        let (r256, s256) = p256_low.split_scalars();
+        let p256_high = p256::ecdsa::Signature::from_scalars(*r256, -*s256).unwrap();
+        assert!(p256_low.normalize_s().is_none(), "low-S control must be normalized");
+        assert!(p256_high.normalize_s().is_some(), "high-S twin must have s > n/2");
+        assert_ne!(p256_low.to_der().as_bytes(), p256_high.to_der().as_bytes());
+
+        let low_sig_256 = TaggedSignature {
+            suite: SignatureSuite::Es256,
+            bytes: p256_low.to_der().as_bytes().to_vec(),
+        };
+        let high_sig_256 = TaggedSignature {
+            suite: SignatureSuite::Es256,
+            bytes: p256_high.to_der().as_bytes().to_vec(),
+        };
+        assert_eq!(verifier.verify(&p256_pk, msg, &low_sig_256).unwrap(), true);
+        assert_eq!(
+            verifier.verify(&p256_pk, msg, &high_sig_256).unwrap(),
+            false,
+            "ES256 high-S signature (s > n/2) MUST be refused"
+        );
+
+        // --- ES384 (P-384) ---
+        let p384_sk = p384::ecdsa::SigningKey::from_slice(&[0x38u8; 48]).unwrap();
+        let p384_pk = TaggedPublicKey {
+            suite: SignatureSuite::Es384,
+            bytes: p384_sk.verifying_key().to_encoded_point(false).as_bytes().to_vec(),
+        };
+        let p384_raw: p384::ecdsa::Signature = p384_sk.sign(msg);
+        let p384_low = p384_raw.normalize_s().unwrap_or(p384_raw);
+        let (r384, s384) = p384_low.split_scalars();
+        let p384_high = p384::ecdsa::Signature::from_scalars(*r384, -*s384).unwrap();
+        assert!(p384_low.normalize_s().is_none(), "low-S control must be normalized");
+        assert!(p384_high.normalize_s().is_some(), "high-S twin must have s > n/2");
+        assert_ne!(p384_low.to_der().as_bytes(), p384_high.to_der().as_bytes());
+
+        let low_sig_384 = TaggedSignature {
+            suite: SignatureSuite::Es384,
+            bytes: p384_low.to_der().as_bytes().to_vec(),
+        };
+        let high_sig_384 = TaggedSignature {
+            suite: SignatureSuite::Es384,
+            bytes: p384_high.to_der().as_bytes().to_vec(),
+        };
+        assert_eq!(verifier.verify(&p384_pk, msg, &low_sig_384).unwrap(), true);
+        assert_eq!(
+            verifier.verify(&p384_pk, msg, &high_sig_384).unwrap(),
+            false,
+            "ES384 high-S signature (s > n/2) MUST be refused"
+        );
+
+        // UpgradeSigningKey::Es384 must always emit low-S canonical DER across many messages.
+        let seed = test_seed();
+        let upg_es384 = derive_operating_upgrade_key(&seed, 1, SignatureSuite::Es384).unwrap();
+        let upg_pk = upg_es384.public_key();
+        for i in 0u8..32 {
+            let m = [b'x', b'0', b'k', i];
+            let sig = upg_es384.sign(&m).unwrap();
+            let parsed = p384::ecdsa::Signature::from_der(&sig.bytes).expect("valid DER");
+            assert!(parsed.normalize_s().is_none(), "UpgradeSigningKey::Es384 emitted high-S on msg {i}");
+            assert_eq!(parsed.to_der().as_bytes(), sig.bytes.as_slice(), "non-canonical DER");
+            assert_eq!(verifier.verify(&upg_pk, &m, &sig).unwrap(), true);
+        }
+
+        // Trailing bytes / non-canonical DER must be refused for both suites.
+        let mut padded_256 = low_sig_256.clone();
+        padded_256.bytes.push(0x00);
+        assert_eq!(verifier.verify(&p256_pk, msg, &padded_256).unwrap(), false);
+
+        let mut padded_384 = low_sig_384.clone();
+        padded_384.bytes.push(0x00);
+        assert_eq!(verifier.verify(&p384_pk, msg, &padded_384).unwrap(), false);
+
+        // Fixed-width raw (r||s) bytes (non-DER) must be refused.
+        let raw_256 = TaggedSignature {
+            suite: SignatureSuite::Es256,
+            bytes: p256_low.to_bytes().to_vec(),
+        };
+        assert_eq!(verifier.verify(&p256_pk, msg, &raw_256).unwrap(), false);
+        let raw_384 = TaggedSignature {
+            suite: SignatureSuite::Es384,
+            bytes: p384_low.to_bytes().to_vec(),
+        };
+        assert_eq!(verifier.verify(&p384_pk, msg, &raw_384).unwrap(), false);
+
+        // Non-canonical ASN.1 DER encodings must be refused (long-form SEQUENCE
+        // length, long-form INTEGER length, redundant leading 0x00, r=0/s=0).
+        fn non_canonical_der_variants(der: &[u8]) -> Vec<Vec<u8>> {
+            assert_eq!(der[0], 0x30);
+            let seq_len = der[1];
+            let body = &der[2..];
+            let mut out = Vec::new();
+            // 1. Long-form SEQUENCE length (0x30 0x81 <len> ...)
+            let mut long_seq = vec![0x30, 0x81, seq_len];
+            long_seq.extend_from_slice(body);
+            out.push(long_seq);
+            // 2. Long-form first INTEGER length (0x02 0x81 <r_len> ...)
+            assert_eq!(body[0], 0x02);
+            let r_len = body[1] as usize;
+            let mut long_r = vec![0x30, seq_len + 1, 0x02, 0x81, body[1]];
+            long_r.extend_from_slice(&body[2..]);
+            out.push(long_r);
+            // 3. Redundant leading 0x00 on r INTEGER
+            let mut extra_zero_r = vec![0x30, seq_len + 1, 0x02, (r_len + 1) as u8, 0x00];
+            extra_zero_r.extend_from_slice(&body[2..]);
+            out.push(extra_zero_r);
+            // 4. r == 0, s == 1 and r == 1, s == 0
+            out.push(vec![0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01]);
+            out.push(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00]);
+            out
+        }
+        for bad in non_canonical_der_variants(&low_sig_256.bytes) {
+            let sig = TaggedSignature { suite: SignatureSuite::Es256, bytes: bad };
+            assert_eq!(verifier.verify(&p256_pk, msg, &sig).unwrap(), false, "non-canonical ES256 DER must be refused");
+        }
+        for bad in non_canonical_der_variants(&low_sig_384.bytes) {
+            let sig = TaggedSignature { suite: SignatureSuite::Es384, bytes: bad };
+            assert_eq!(verifier.verify(&p384_pk, msg, &sig).unwrap(), false, "non-canonical ES384 DER must be refused");
+        }
+
+        // Exact half-order boundary: s = floor(n/2) is low-S, s = floor(n/2) + 1 is high-S.
+        {
+            use p256::elliptic_curve::ops::Reduce;
+            use p256::elliptic_curve::Curve;
+            let half_256 = p256::Scalar::reduce(p256::NistP256::ORDER.shr_vartime(1));
+            let one_256 = p256::Scalar::ONE;
+            let sig_half_256 = p256::ecdsa::Signature::from_scalars(one_256, half_256).unwrap();
+            let sig_over_256 = p256::ecdsa::Signature::from_scalars(one_256, half_256 + one_256).unwrap();
+            assert!(sig_half_256.normalize_s().is_none(), "P-256 floor(n/2) must be low-S");
+            assert!(sig_over_256.normalize_s().is_some(), "P-256 floor(n/2)+1 must be high-S");
+
+            let half_384 = p384::Scalar::reduce(p384::NistP384::ORDER.shr_vartime(1));
+            let one_384 = p384::Scalar::ONE;
+            let sig_half_384 = p384::ecdsa::Signature::from_scalars(one_384, half_384).unwrap();
+            let sig_over_384 = p384::ecdsa::Signature::from_scalars(one_384, half_384 + one_384).unwrap();
+            assert!(sig_half_384.normalize_s().is_none(), "P-384 floor(n/2) must be low-S");
+            assert!(sig_over_384.normalize_s().is_some(), "P-384 floor(n/2)+1 must be high-S");
+        }
+
+        // M1: Compressed (0x02/0x03) and compact (0x05) SEC1 public keys must be refused.
+        let p256_compressed_pk = TaggedPublicKey {
+            suite: SignatureSuite::Es256,
+            bytes: p256_sk.verifying_key().to_encoded_point(true).as_bytes().to_vec(),
+        };
+        assert_eq!(
+            verifier.verify(&p256_compressed_pk, msg, &low_sig_256).unwrap(),
+            false,
+            "compressed ES256 SEC1 public key must be refused"
+        );
+        let mut p256_compact_bytes = p256_sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        p256_compact_bytes[0] = 0x05;
+        let p256_compact_pk = TaggedPublicKey { suite: SignatureSuite::Es256, bytes: p256_compact_bytes };
+        assert_eq!(verifier.verify(&p256_compact_pk, msg, &low_sig_256).unwrap(), false);
+
+        let p384_compressed_pk = TaggedPublicKey {
+            suite: SignatureSuite::Es384,
+            bytes: p384_sk.verifying_key().to_encoded_point(true).as_bytes().to_vec(),
+        };
+        assert_eq!(
+            verifier.verify(&p384_compressed_pk, msg, &low_sig_384).unwrap(),
+            false,
+            "compressed ES384 SEC1 public key must be refused"
+        );
+        let mut p384_compact_bytes = p384_sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        p384_compact_bytes[0] = 0x05;
+        let p384_compact_pk = TaggedPublicKey { suite: SignatureSuite::Es384, bytes: p384_compact_bytes };
+        assert_eq!(verifier.verify(&p384_compact_pk, msg, &low_sig_384).unwrap(), false);
+
+        // End-to-end UpgradeHistory::fold regression: a high-S malleated ES384
+        // CryptoUpgradeFact MUST be refused by UpgradeHistory::fold and cannot
+        // compete in candidate digest selection.
+        let legacy = crate::rotation_root(&seed);
+        let gen0_es384 = derive_upgrade_key(&seed, 0, SignatureSuite::Es384).unwrap();
+        let gen1_pq = derive_upgrade_key(&seed, 1, SignatureSuite::MlDsa65).unwrap();
+        let anchor = legacy_anchor(&legacy, gen0_es384.commitment(CommitmentHash::Sha256).unwrap());
+        let valid_fact = CryptoUpgradeFact::sign_with(
+            1,
+            Timestamp::from(10_000u64),
+            gen0_es384.public_key(),
+            gen1_pq.commitment(CommitmentHash::Sha256).unwrap(),
+            None,
+            vec![],
+            None,
+            |m| Ok(gen0_es384.sign(m).expect("es384 sign")),
+        )
+        .unwrap();
+        let parsed_fact_sig = p384::ecdsa::Signature::from_der(&valid_fact.signature.bytes).unwrap();
+        let (fr, fs) = parsed_fact_sig.split_scalars();
+        let high_fact_sig = p384::ecdsa::Signature::from_scalars(*fr, -*fs).unwrap();
+        let mut malleated_fact = valid_fact.clone();
+        malleated_fact.signature.bytes = high_fact_sig.to_der().as_bytes().to_vec();
+        assert_ne!(valid_fact.encode(), malleated_fact.encode());
+
+        // High-S fact alone MUST NOT advance generation.
+        let only_high = UpgradeHistory::fold(&anchor, &[malleated_fact.clone()], &verifier);
+        assert_eq!(only_high.generation(), 0, "high-S ES384 CryptoUpgradeFact must be rejected by UpgradeHistory::fold");
+        // Together with valid low-S fact, only the canonical low-S fact is accepted.
+        let both = UpgradeHistory::fold(&anchor, &[malleated_fact, valid_fact.clone()], &verifier);
+        assert_eq!(both.generation(), 1);
+        assert_eq!(both.accepted()[0].signature.bytes, valid_fact.signature.bytes);
     }
 }

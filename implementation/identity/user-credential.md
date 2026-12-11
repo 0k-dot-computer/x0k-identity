@@ -275,7 +275,7 @@ signatures that no private key made.
 
 ```rust {#algorithm-keys}
 /// Byte length of a NIST FIPS 204 ML-DSA-65 public key.
-const ML_DSA_65_PK_LEN: usize = fips204::ml_dsa_65::PK_LEN;
+const ML_DSA_65_PK_LEN: usize = libcrux_ml_dsa::ml_dsa_65::MLDSA65VerificationKey::len();
 
 impl CredentialAlgorithm {
     /// The COSE algorithm identifier (private-use range for hybrid).
@@ -305,7 +305,7 @@ impl CredentialAlgorithm {
     /// that do not parse, curve identity points, non-canonical Ed25519 y
     /// coordinates, and Ed25519 keys of small order.
     pub fn canonical_public_key(self, public_key: &[u8]) -> Result<Vec<u8>, InvalidCredential> {
-        use fips204::traits::SerDes as _;
+        use libcrux_ml_dsa::ml_dsa_65;
         match self {
             Self::Es256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
                 .map(|key| key.to_encoded_point(false).as_bytes().to_vec())
@@ -319,9 +319,8 @@ impl CredentialAlgorithm {
             Self::MlDsa65 => {
                 let arr: [u8; ML_DSA_65_PK_LEN] =
                     public_key.try_into().map_err(|_| InvalidCredential::PublicKey(self))?;
-                let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(arr)
-                    .map_err(|_| InvalidCredential::PublicKey(self))?;
-                Ok(pk.into_bytes().to_vec())
+                let pk = ml_dsa_65::MLDSA65VerificationKey::new(arr);
+                Ok(pk.as_slice().to_vec())
             }
             Self::HybridEd25519MlDsa65 => {
                 if public_key.len() != 32 + ML_DSA_65_PK_LEN {
@@ -330,11 +329,10 @@ impl CredentialAlgorithm {
                 let ed = ed25519_key(&public_key[..32]).ok_or(InvalidCredential::PublicKey(self))?;
                 let pq_arr: [u8; ML_DSA_65_PK_LEN] =
                     public_key[32..].try_into().map_err(|_| InvalidCredential::PublicKey(self))?;
-                let pq = fips204::ml_dsa_65::PublicKey::try_from_bytes(pq_arr)
-                    .map_err(|_| InvalidCredential::PublicKey(self))?;
+                let pq = ml_dsa_65::MLDSA65VerificationKey::new(pq_arr);
                 let mut out = Vec::with_capacity(32 + ML_DSA_65_PK_LEN);
                 out.extend_from_slice(&ed.to_bytes());
-                out.extend_from_slice(&pq.into_bytes());
+                out.extend_from_slice(pq.as_slice());
                 Ok(out)
             }
         }
@@ -1058,7 +1056,9 @@ and its bytes, in the order the type lists them; an Ed25519 signature is its
 longer than 64 KiB, a short field or a trailing byte is refused, and what it
 reads must encode back to exactly the bytes it read. The encoding names
 neither the request nor the credential. The answer that carries it does
-(`implementation:approver/credential-answer`).
+(`implementation:approver/credential-answer`). `ecdsa_canonical_twins` exposes
+the canonical low-S and high-S DER twins of an ECDSA assertion so legacy
+raw-bytes ceiling digests remain matchable across `s -> n - s`.
 
 <a name="chunk-assertion-encoding"></a><sub>[`src/lib.rs`](../../crates/x0k-user-credential/src/lib.rs) · `#assertion-encoding`</sub>
 
@@ -1115,6 +1115,82 @@ impl CredentialAssertion {
             return Err(Refusal::Encoding);
         }
         Ok(assertion)
+    }
+
+    /// Canonical DER low-S and high-S twin variants of this assertion when it
+    /// carries an ECDSA (P-256 or P-384) signature.
+    ///
+    /// Allows `DeviceClasses::standing` to match pre-existing ceilings keyed
+    /// by a legacy raw-bytes certificate digest even if a capped device
+    /// republishes its own certificate with `s -> n - s` (overwriting the
+    /// original copy).
+    pub fn ecdsa_canonical_twins(&self) -> Vec<Self> {
+        fn p256_der_twins(sig_bytes: &[u8]) -> Vec<Vec<u8>> {
+            let Ok(sig) = p256::ecdsa::Signature::from_der(sig_bytes) else {
+                return Vec::new();
+            };
+            let low = sig.normalize_s().unwrap_or(sig);
+            let (r, s) = low.split_scalars();
+            let mut out = vec![low.to_der().as_bytes().to_vec()];
+            if let Ok(high) = p256::ecdsa::Signature::from_scalars(*r, -*s) {
+                let high_der = high.to_der().as_bytes().to_vec();
+                if high_der != out[0] {
+                    out.push(high_der);
+                }
+            }
+            out
+        }
+        fn p384_der_twins(sig_bytes: &[u8]) -> Vec<Vec<u8>> {
+            let Ok(sig) = p384::ecdsa::Signature::from_der(sig_bytes) else {
+                return Vec::new();
+            };
+            let low = sig.normalize_s().unwrap_or(sig);
+            let (r, s) = low.split_scalars();
+            let mut out = vec![low.to_der().as_bytes().to_vec()];
+            if let Ok(high) = p384::ecdsa::Signature::from_scalars(*r, -*s) {
+                let high_der = high.to_der().as_bytes().to_vec();
+                if high_der != out[0] {
+                    out.push(high_der);
+                }
+            }
+            out
+        }
+        fn der_twins_either(sig_bytes: &[u8]) -> Vec<Vec<u8>> {
+            // Try P-256 first so a P-256 signature is never re-interpreted as a
+            // P-384 scalar (every P-256 scalar satisfies < n_384/2).
+            let p256_twins = p256_der_twins(sig_bytes);
+            if !p256_twins.is_empty() {
+                p256_twins
+            } else {
+                p384_der_twins(sig_bytes)
+            }
+        }
+        match self {
+            Self::Webauthn { authenticator_data, client_data_json, signature } => der_twins_either(signature)
+                .into_iter()
+                .map(|signature| Self::Webauthn {
+                    authenticator_data: authenticator_data.clone(),
+                    client_data_json: client_data_json.clone(),
+                    signature,
+                })
+                .collect(),
+            Self::Ctap2 { authenticator_data, signature } => der_twins_either(signature)
+                .into_iter()
+                .map(|signature| Self::Ctap2 {
+                    authenticator_data: authenticator_data.clone(),
+                    signature,
+                })
+                .collect(),
+            Self::P256 { signature } => p256_der_twins(signature)
+                .into_iter()
+                .map(|signature| Self::P256 { signature })
+                .collect(),
+            Self::P384 { signature } => p384_der_twins(signature)
+                .into_iter()
+                .map(|signature| Self::P384 { signature })
+                .collect(),
+            Self::Ed25519 { .. } | Self::MlDsa65 { .. } | Self::HybridEd25519MlDsa65 { .. } => Vec::new(),
+        }
     }
 }
 
@@ -1412,8 +1488,11 @@ pub fn verify_authenticator_assertion(
 }
 ```
 
-The signature check itself is one call per algorithm. ES256 signatures are
-DER, as authenticators and the Secure Enclave return them. Ed25519 uses
+The signature check itself is one call per algorithm. ES256 and ES384
+require canonical uncompressed SEC1 public keys (`0x04 || X || Y`, 65 or 97
+bytes) and canonical DER signatures (`parsed.to_der().as_bytes() == signature`),
+while continuing to accept high-S scalars produced by hardware tokens
+(FIDO2 authenticators and the Secure Enclave). Ed25519 uses
 `verify_strict`, which refuses the non-canonical signatures plain
 verification lets through.
 
@@ -1430,9 +1509,20 @@ fn verify_signature(
     match algorithm {
         CredentialAlgorithm::Es256 => {
             use p256::ecdsa::signature::Verifier as _;
+            if public_key.len() != 65 || public_key[0] != 0x04 {
+                return Err(Refusal::PublicKey);
+            }
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| Refusal::PublicKey)?;
-            let signature = p256::ecdsa::Signature::from_der(signature).map_err(|_| Refusal::SignatureEncoding)?;
-            key.verify(message, &signature).map_err(|_| Refusal::Signature)
+            if key.to_encoded_point(false).as_bytes() != public_key {
+                return Err(Refusal::PublicKey);
+            }
+            let parsed = p256::ecdsa::Signature::from_der(signature).map_err(|_| Refusal::SignatureEncoding)?;
+            if parsed.to_der().as_bytes() != signature {
+                return Err(Refusal::SignatureEncoding);
+            }
+            // Hardware tokens (FIDO2 / Secure Enclave) may emit high-S ECDSA signatures;
+            // canonical DER is enforced while high-S remains accepted.
+            key.verify(message, &parsed).map_err(|_| Refusal::Signature)
         }
         CredentialAlgorithm::EdDsa => {
             let key = ed25519_key(public_key).ok_or(Refusal::PublicKey)?;
@@ -1441,46 +1531,129 @@ fn verify_signature(
         }
         CredentialAlgorithm::Es384 => {
             use p384::ecdsa::signature::Verifier as _;
-            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| Refusal::PublicKey)?;
-            let signature = p384::ecdsa::Signature::from_der(signature).map_err(|_| Refusal::SignatureEncoding)?;
-            key.verify(message, &signature).map_err(|_| Refusal::Signature)
-        }
-        CredentialAlgorithm::MlDsa65 => {
-            use fips204::traits::{SerDes as _, Verifier as _};
-            let pk_arr: [u8; fips204::ml_dsa_65::PK_LEN] =
-                public_key.try_into().map_err(|_| Refusal::PublicKey)?;
-            let key = fips204::ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| Refusal::PublicKey)?;
-            let sig_arr: [u8; fips204::ml_dsa_65::SIG_LEN] =
-                signature.try_into().map_err(|_| Refusal::SignatureEncoding)?;
-            if key.verify(message, &sig_arr, &[]) {
-                Ok(())
-            } else {
-                Err(Refusal::Signature)
-            }
-        }
-        CredentialAlgorithm::HybridEd25519MlDsa65 => {
-            use fips204::traits::{SerDes as _, Verifier as _};
-            if public_key.len() != 32 + fips204::ml_dsa_65::PK_LEN {
+            if public_key.len() != 97 || public_key[0] != 0x04 {
                 return Err(Refusal::PublicKey);
             }
-            if signature.len() != 64 + fips204::ml_dsa_65::SIG_LEN {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| Refusal::PublicKey)?;
+            if key.to_encoded_point(false).as_bytes() != public_key {
+                return Err(Refusal::PublicKey);
+            }
+            let parsed = p384::ecdsa::Signature::from_der(signature).map_err(|_| Refusal::SignatureEncoding)?;
+            if parsed.to_der().as_bytes() != signature {
+                return Err(Refusal::SignatureEncoding);
+            }
+            // Hardware tokens may emit high-S ECDSA signatures; canonical DER is enforced
+            // while high-S remains accepted.
+            key.verify(message, &parsed).map_err(|_| Refusal::Signature)
+        }
+        CredentialAlgorithm::MlDsa65 => {
+            use libcrux_ml_dsa::ml_dsa_65;
+            let pk_arr: [u8; ml_dsa_65::MLDSA65VerificationKey::len()] =
+                public_key.try_into().map_err(|_| Refusal::PublicKey)?;
+            let key = ml_dsa_65::MLDSA65VerificationKey::new(pk_arr);
+            let sig_arr: [u8; ml_dsa_65::MLDSA65Signature::len()] =
+                signature.try_into().map_err(|_| Refusal::SignatureEncoding)?;
+            let sig = ml_dsa_65::MLDSA65Signature::new(sig_arr);
+            ml_dsa_65::verify(&key, message, &[], &sig).map_err(|_| Refusal::Signature)
+        }
+        CredentialAlgorithm::HybridEd25519MlDsa65 => {
+            use libcrux_ml_dsa::ml_dsa_65;
+            if public_key.len() != 32 + ml_dsa_65::MLDSA65VerificationKey::len() {
+                return Err(Refusal::PublicKey);
+            }
+            if signature.len() != 64 + ml_dsa_65::MLDSA65Signature::len() {
                 return Err(Refusal::SignatureEncoding);
             }
             let ed_key = ed25519_key(&public_key[..32]).ok_or(Refusal::PublicKey)?;
-            let pq_pk_arr: [u8; fips204::ml_dsa_65::PK_LEN] =
+            let pq_pk_arr: [u8; ml_dsa_65::MLDSA65VerificationKey::len()] =
                 public_key[32..].try_into().map_err(|_| Refusal::PublicKey)?;
-            let pq_key = fips204::ml_dsa_65::PublicKey::try_from_bytes(pq_pk_arr).map_err(|_| Refusal::PublicKey)?;
+            let pq_key = ml_dsa_65::MLDSA65VerificationKey::new(pq_pk_arr);
             let ed_sig =
                 ed25519_dalek::Signature::from_slice(&signature[..64]).map_err(|_| Refusal::SignatureEncoding)?;
-            let pq_sig_arr: [u8; fips204::ml_dsa_65::SIG_LEN] =
+            let pq_sig_arr: [u8; ml_dsa_65::MLDSA65Signature::len()] =
                 signature[64..].try_into().map_err(|_| Refusal::SignatureEncoding)?;
+            let pq_sig = ml_dsa_65::MLDSA65Signature::new(pq_sig_arr);
             ed_key.verify_strict(message, &ed_sig).map_err(|_| Refusal::Signature)?;
-            if pq_key.verify(message, &pq_sig_arr, &[]) {
-                Ok(())
-            } else {
-                Err(Refusal::Signature)
-            }
+            ml_dsa_65::verify(&pq_key, message, &[], &pq_sig).map_err(|_| Refusal::Signature)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_signature_enforces_canonical_der_and_uncompressed_sec1_while_allowing_high_s() {
+        use p256::ecdsa::signature::Signer as _;
+        use p384::ecdsa::signature::Signer as _;
+
+        let msg = b"medium-trio-ecdsa-assertion";
+
+        // P-256: canonical low-S & high-S succeed; non-minimal DER & compressed SEC1 refused.
+        let sk256 = p256::ecdsa::SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+        let vk256 = *sk256.verifying_key();
+        let pk256_uncomp = vk256.to_encoded_point(false).as_bytes().to_vec();
+        let pk256_comp = vk256.to_encoded_point(true).as_bytes().to_vec();
+        let raw256: p256::ecdsa::Signature = sk256.sign(msg);
+        let low256 = raw256.normalize_s().unwrap_or(raw256);
+        let (r256, s256) = low256.split_scalars();
+        let high256 = p256::ecdsa::Signature::from_scalars(*r256, -*s256).unwrap();
+        let low256_der = low256.to_der().as_bytes().to_vec();
+        let high256_der = high256.to_der().as_bytes().to_vec();
+
+        assert!(verify_signature(CredentialAlgorithm::Es256, &pk256_uncomp, msg, &low256_der).is_ok());
+        assert!(
+            verify_signature(CredentialAlgorithm::Es256, &pk256_uncomp, msg, &high256_der).is_ok(),
+            "hardware-token high-S canonical DER MUST remain accepted"
+        );
+
+        let mut long_form = vec![0x30, 0x81, low256_der[1]];
+        long_form.extend_from_slice(&low256_der[2..]);
+        let mut extra_zero = vec![0x30, low256_der[1] + 1, 0x02, low256_der[3] + 1, 0x00];
+        extra_zero.extend_from_slice(&low256_der[4..]);
+        let mut trailing = low256_der.clone();
+        trailing.push(0x00);
+        for bad_der in [&long_form, &extra_zero, &trailing] {
+            assert_eq!(
+                verify_signature(CredentialAlgorithm::Es256, &pk256_uncomp, msg, bad_der),
+                Err(Refusal::SignatureEncoding),
+                "non-canonical P-256 DER must be refused"
+            );
+        }
+        assert_eq!(
+            verify_signature(CredentialAlgorithm::Es256, &pk256_comp, msg, &low256_der),
+            Err(Refusal::PublicKey),
+            "compressed P-256 SEC1 key must be refused"
+        );
+
+        // P-384: canonical low-S & high-S succeed; non-minimal DER & compressed SEC1 refused.
+        let sk384 = p384::ecdsa::SigningKey::from_slice(&[0x44u8; 48]).unwrap();
+        let vk384 = *sk384.verifying_key();
+        let pk384_uncomp = vk384.to_encoded_point(false).as_bytes().to_vec();
+        let pk384_comp = vk384.to_encoded_point(true).as_bytes().to_vec();
+        let raw384: p384::ecdsa::Signature = sk384.sign(msg);
+        let low384 = raw384.normalize_s().unwrap_or(raw384);
+        let (r384, s384) = low384.split_scalars();
+        let high384 = p384::ecdsa::Signature::from_scalars(*r384, -*s384).unwrap();
+        let low384_der = low384.to_der().as_bytes().to_vec();
+        let high384_der = high384.to_der().as_bytes().to_vec();
+
+        assert!(verify_signature(CredentialAlgorithm::Es384, &pk384_uncomp, msg, &low384_der).is_ok());
+        assert!(verify_signature(CredentialAlgorithm::Es384, &pk384_uncomp, msg, &high384_der).is_ok());
+
+        let mut p384_long_form = vec![0x30, 0x81, low384_der[1]];
+        p384_long_form.extend_from_slice(&low384_der[2..]);
+        assert_eq!(
+            verify_signature(CredentialAlgorithm::Es384, &pk384_uncomp, msg, &p384_long_form),
+            Err(Refusal::SignatureEncoding),
+            "non-canonical P-384 DER must be refused"
+        );
+        assert_eq!(
+            verify_signature(CredentialAlgorithm::Es384, &pk384_comp, msg, &low384_der),
+            Err(Refusal::PublicKey),
+            "compressed P-384 SEC1 key must be refused"
+        );
     }
 }
 ```
@@ -2478,7 +2651,7 @@ that link `x0k-entry-types`.
 ```toml {#manifest file="Cargo.toml"}
 [package]
 name = "x0k-user-credential"
-version = "0.2.1"
+version = "0.3.0"
 edition = { workspace = true }
 license = "MIT"
 description = "A person's user credentials, the challenge a root act's assertion signs, and the check of its four assertion formats"
@@ -2492,7 +2665,7 @@ path = "src/lib.rs"
 [dependencies]
 base64ct = { version = "1.6", features = ["alloc"] }
 ed25519-dalek = "2"
-fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
 serde = { version = "1", features = ["derive"] }
@@ -3010,6 +3183,60 @@ fn registering_and_revoking_a_credential_have_their_own_stable_encodings_and_alo
 }
 
 #[test]
+fn ecdsa_canonical_twins_returns_exact_curve_low_and_high_s_pairs() {
+    use p256::ecdsa::signature::Signer as _;
+    let msg = b"x0k-twin-check";
+    let p256_sk = p256::ecdsa::SigningKey::from_slice(&[0x25u8; 32]).unwrap();
+    let p256_sig: p256::ecdsa::Signature = p256_sk.sign(msg);
+    let p256_low = p256_sig.normalize_s().unwrap_or(p256_sig);
+    let (r256, s256) = p256_low.split_scalars();
+    let p256_high = p256::ecdsa::Signature::from_scalars(*r256, -*s256).unwrap();
+
+    let a256_low = CredentialAssertion::P256 { signature: p256_low.to_der().as_bytes().to_vec() };
+    let a256_high = CredentialAssertion::P256 { signature: p256_high.to_der().as_bytes().to_vec() };
+    let twins_256 = a256_low.ecdsa_canonical_twins();
+    assert_eq!(twins_256.len(), 2, "P-256 must produce exactly 2 twins (never a bogus P-384 twin)");
+    assert_eq!(twins_256, vec![a256_low.clone(), a256_high.clone()]);
+    assert_eq!(a256_high.ecdsa_canonical_twins(), twins_256);
+
+    // WebAuthn & Ctap2 with P-256 must also yield exactly 2 twins.
+    let ctap_256 = CredentialAssertion::Ctap2 {
+        authenticator_data: vec![0xaa; 37],
+        signature: p256_low.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(ctap_256.ecdsa_canonical_twins().len(), 2);
+    let webauthn_256 = CredentialAssertion::Webauthn {
+        authenticator_data: vec![0xaa; 37],
+        client_data_json: b"{}".to_vec(),
+        signature: p256_high.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(webauthn_256.ecdsa_canonical_twins().len(), 2);
+
+    // P-384 produces exactly 2 P-384 twins.
+    let p384_sk = p384::ecdsa::SigningKey::from_slice(&[0x38u8; 48]).unwrap();
+    let p384_sig: p384::ecdsa::Signature = p384_sk.sign(msg);
+    let p384_low = p384_sig.normalize_s().unwrap_or(p384_sig);
+    let (r384, s384) = p384_low.split_scalars();
+    let p384_high = p384::ecdsa::Signature::from_scalars(*r384, -*s384).unwrap();
+    let a384_low = CredentialAssertion::P384 { signature: p384_low.to_der().as_bytes().to_vec() };
+    let a384_high = CredentialAssertion::P384 { signature: p384_high.to_der().as_bytes().to_vec() };
+    let twins_384 = a384_low.ecdsa_canonical_twins();
+    assert_eq!(twins_384.len(), 2);
+    assert_eq!(twins_384, vec![a384_low.clone(), a384_high.clone()]);
+    assert_eq!(a384_high.ecdsa_canonical_twins(), twins_384);
+    let webauthn_384 = CredentialAssertion::Webauthn {
+        authenticator_data: vec![0xbb; 37],
+        client_data_json: b"{}".to_vec(),
+        signature: p384_high.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(webauthn_384.ecdsa_canonical_twins().len(), 2);
+
+    // Non-ECDSA and malformed DER yield empty.
+    assert!(CredentialAssertion::Ed25519 { signature: [7u8; 64] }.ecdsa_canonical_twins().is_empty());
+    assert!(CredentialAssertion::P256 { signature: vec![0x30, 0x00] }.ecdsa_canonical_twins().is_empty());
+}
+
+#[test]
 fn an_assertion_reads_back_only_from_its_own_canonical_bytes() {
     let challenge = device_certificate(b"alice-phone-certificate", ALICE);
     let (p256, ed25519) = (TestKey::p256(1), TestKey::ed25519(2));
@@ -3373,7 +3600,7 @@ fn an_admission_assertion_answers_no_other_challenge_and_back() {
 #[test]
 fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     use ed25519_dalek::Signer as _;
-    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+    use libcrux_ml_dsa::ml_dsa_65;
 
     let challenge = device_certificate(b"pq-credential-act", ALICE);
     let encoded = challenge.encode();
@@ -3395,8 +3622,8 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     assert_eq!(verify_root_act(&es384_cred, &challenge, &p384_assertion).unwrap(), AssertionFlags::NOT_CARRIED);
 
     // ML-DSA-65 PasswordWrapped
-    let (pq_pk, pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x45; 32]);
-    let pq_pk_bytes = pq_pk.into_bytes();
+    let pq_kp = ml_dsa_65::generate_key_pair([0x45; 32]);
+    let pq_pk_bytes = *pq_kp.verification_key.as_ref();
     let pq_cred = UserCredential::new(
         CredentialKind::PasswordWrapped,
         CredentialAlgorithm::MlDsa65,
@@ -3405,7 +3632,15 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     .unwrap();
     assert!(pq_cred.encode().starts_with(CREDENTIAL_DOMAIN_V2));
     assert_eq!(UserCredential::decode(&pq_cred.encode()).unwrap(), pq_cred);
-    let pq_sig = pq_sk.try_sign_with_seed(&[0x11; 32], &encoded, &[]).unwrap().to_vec();
+    let pq_sig = ml_dsa_65::sign(&pq_kp.signing_key, &encoded, &[], [0x11; 32])
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    // Pre-swap FIPS 204 golden digests: UserCredential v2 public key and
+    // CredentialAssertion signature bytes are invariant across ML-DSA-65 backends.
+    assert_eq!(hex(Sha256::digest(&encoded).as_slice()), "58f0ab5075d3372cabc7998b43cb3d70526bf58f6d37325b185c827bd5c12d97");
+    assert_eq!(hex(Sha256::digest(&pq_pk_bytes).as_slice()), "1086381f06bd0ab3f96f765d497344e68244c7b541688d24da11bb4f7172fa3e");
+    assert_eq!(hex(Sha256::digest(&pq_sig).as_slice()), "a3747db9d3e8ed721dd3b77cd93048ac968bbe707120b29987e63de2320f62bf");
     let pq_assertion = CredentialAssertion::MlDsa65 { signature: pq_sig.clone() };
     assert_eq!(CredentialAssertion::decode(&pq_assertion.encode()).unwrap(), pq_assertion);
     assert_eq!(verify_root_act(&pq_cred, &challenge, &pq_assertion).unwrap(), AssertionFlags::NOT_CARRIED);
@@ -3417,9 +3652,31 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
         Err(Refusal::Signature)
     );
 
+    // Malformed ML-DSA-65 hint encodings (count > omega=55, non-monotonic indices) and wrong lengths must fail closed.
+    let mut overflow_hint = pq_sig.clone();
+    let sig_len = ml_dsa_65::MLDSA65Signature::len();
+    overflow_hint[sig_len - 1] = 200;
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: overflow_hint }),
+        Err(Refusal::Signature)
+    );
+    let mut non_mono_hint = pq_sig.clone();
+    let h_start = sig_len - (55 + 6);
+    non_mono_hint[h_start] = 5;
+    non_mono_hint[h_start + 1] = 3;
+    non_mono_hint[sig_len - 6] = 2;
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: non_mono_hint }),
+        Err(Refusal::Signature)
+    );
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: pq_sig[..sig_len - 1].to_vec() }),
+        Err(Refusal::SignatureEncoding)
+    );
+
     // Hybrid Ed25519 + ML-DSA-65 PasswordWrapped
     let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
-    let mut hybrid_pk = Vec::with_capacity(32 + fips204::ml_dsa_65::PK_LEN);
+    let mut hybrid_pk = Vec::with_capacity(32 + ml_dsa_65::MLDSA65VerificationKey::len());
     hybrid_pk.extend_from_slice(ed_sk.verifying_key().as_bytes());
     hybrid_pk.extend_from_slice(&pq_pk_bytes);
     let hybrid_cred = UserCredential::new(
@@ -3466,6 +3723,7 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
         Err(Refusal::Signature)
     );
 }
+
 ```
 
 What is hard here is not the signature math but the binding. Each field of

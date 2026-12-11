@@ -41,7 +41,7 @@ verifiers x0k itself runs.
 ```toml {#manifest file="Cargo.toml"}
 [package]
 name = "x0k-identity-types"
-version = "0.2.1"
+version = "0.3.0"
 edition = { workspace = true }
 license = "MIT"
 description = "Pure-Rust identity, key-history, post-quantum crypto-upgrade, and device-certificate primitives for x0k"
@@ -66,7 +66,7 @@ thiserror = "1"
 tracing = "0.1"
 
 # User credentials as root keys (credential_fact, device_cert_credential).
-x0k-user-credential = { path = "../x0k-user-credential", optional = true , version = "0.2.1" }
+x0k-user-credential = { path = "../x0k-user-credential", optional = true , version = "0.3.0" }
 
 # Async durable file replacement (record_file::replace_durably_async).
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
@@ -88,7 +88,7 @@ x0k-integration = [] # severed in this publication: its dependency is not publis
 # and its doctests, the refusal of a bare retirement set among them.
 x0k-identity-types = { path = "", features = ["credentials"] }
 base64ct = { version = "1.6", features = ["alloc"] }
-fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 proptest = "1"
 tempfile = "3"

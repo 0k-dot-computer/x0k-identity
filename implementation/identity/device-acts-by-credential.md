@@ -701,9 +701,9 @@ window is no device: it is not certified, it countersigns nothing, and no
 revocation it filed applies.
 
 A device's certificate is the one counting certificate for its key with the
-latest issue time, then the greatest act id, then the greatest bytes, so two
-answers to one body, which an ES256 authenticator signs differently, settle
-the same in every order. Both forms can certify one key; the device is
+latest issue time, then the greatest act id. Two copies with the same `act_id`
+carry the same unsigned body and are the same act: `judge` deduplicates them
+so no rank, digest, or equality check ever depends on signature bytes. Both forms can certify one key; the device is
 certified when either counts. A credential-signed certificate has no
 issuer's window: the device is certified at every time asked about until a
 revocation dated at or before it, since its credential's revocation already
@@ -722,7 +722,7 @@ certificate naming another node moves the key to it.
 ```rust {#strata}
 
 /// What the credential-signed acts among a registry's facts decide.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CredentialActs {
     /// The certificate that counts for each device key.
     pub(crate) certified: BTreeMap<[u8; 32], CredentialDeviceAct>,
@@ -731,7 +731,31 @@ pub(crate) struct CredentialActs {
     /// The counting certificate that names a node, per device key: the
     /// latest of those, by the order `certified` settles by.
     pub(crate) naming_a_node: BTreeMap<[u8; 32], CredentialDeviceAct>,
+    /// Every legacy raw-bytes digest (`blake3::hash(&act.encode())`) observed
+    /// across all standing copies of each counting `act_id`, so ceilings
+    /// issued before signature-invariant digests still bind regardless of
+    /// arrival order when a malleated copy is published beside the original.
+    pub(crate) legacy_digests: BTreeMap<ActId, BTreeSet<[u8; 32]>>,
 }
+
+impl PartialEq for CredentialActs {
+    fn eq(&self, other: &Self) -> bool {
+        // Two copies with the same `act_id` carry the same unsigned `body` and
+        // are the same act; comparing by `body` keeps `DeviceRegistry::fold`
+        // order-insensitive without ever ranking on signature bytes.
+        self.revoked == other.revoked
+            && self.certified.len() == other.certified.len()
+            && self.certified.iter().zip(other.certified.iter()).all(|((k1, a1), (k2, a2))| k1 == k2 && a1.body == a2.body)
+            && self.naming_a_node.len() == other.naming_a_node.len()
+            && self
+                .naming_a_node
+                .iter()
+                .zip(other.naming_a_node.iter())
+                .all(|((k1, a1), (k2, a2))| k1 == k2 && a1.body == a2.body)
+    }
+}
+
+impl Eq for CredentialActs {}
 
 /// `ground` and every device a certificate among `certificates` adds,
 /// repeated to a fixpoint: a certificate adds its device when its acting
@@ -764,9 +788,10 @@ pub fn operating_roots(history: &KeyHistory) -> BTreeSet<[u8; 32]> {
 }
 
 /// The order two counting certificates for one device settle by: issue
-/// time, act id, then bytes.
-fn cert_act_rank(certificate: &CredentialDeviceAct) -> (Timestamp, ActId, Vec<u8>) {
-    (certificate.body.change.time(), certificate.act_id(), certificate.encode())
+/// time, then act id. Two copies with the same `act_id` are the same act
+/// (identical unsigned body) and never rank by signature bytes.
+fn cert_act_rank(certificate: &CredentialDeviceAct) -> (Timestamp, ActId) {
+    (certificate.body.change.time(), certificate.act_id())
 }
 ```
 
@@ -820,8 +845,20 @@ impl CredentialActs {
         };
         let certified = grounded(&ground, &standing, kept);
         let mut acts = Self::default();
+        let mut seen_acts: BTreeSet<ActId> = BTreeSet::new();
         for &certificate in &standing {
             if !certified.contains(&certificate.body.acting_node) || !kept(certificate) {
+                continue;
+            }
+            let act_id = certificate.act_id();
+            acts.legacy_digests
+                .entry(act_id)
+                .or_default()
+                .insert(*blake3::hash(&certificate.encode()).as_bytes());
+            // Two copies with the same `act_id` are the same act: dedupe after
+            // recording the copy's legacy digest so no rank or set ever depends
+            // on signature bytes.
+            if !seen_acts.insert(act_id) {
                 continue;
             }
             let device = certificate.body.change.device_key();

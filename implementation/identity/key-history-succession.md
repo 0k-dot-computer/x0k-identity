@@ -857,11 +857,27 @@ pub enum RootPin {
 /// `KeyHistory::with_credentials`; the queries on them live with that fold
 /// in `entry::credential_fact`. Without it the history holds successions
 /// only.
+/// A certified device other than the DID key wrote a genesis succession naming
+/// a candidate rotation root, and no DID-signed [`RotationAnchorStatement`]
+/// names it yet. While a candidate stands unanchored, the operating root stays
+/// unmoved and root acts are refused by name until the person confirms and
+/// writes the anchor (`x0k auth write-anchor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a certified device proposed candidate rotation root {} with no DID-signed anchor statement; verify the fingerprint and run `x0k auth write-anchor` before performing root acts", hex::encode(.candidate))]
+pub struct UnanchoredCandidateRoot {
+    pub candidate: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyHistory {
     anchor: KeyAnchor,
     /// The accepted successions, one per epoch, in epoch order starting at 1.
     accepted: Vec<SuccessionFact>,
+    /// A candidate rotation root proposed by a certified device other than the
+    /// DID key under `RootPin::Unpinned` with no DID-signed anchor statement.
+    /// When `Some`, the operating root stays at the DID key and root acts are
+    /// refused by name until anchored.
+    unanchored_candidate: Option<[u8; 32]>,
     /// The credential facts folded in, placed in causal order.
     #[cfg(feature = "credentials")]
     pub(super) credentials: CredentialFold,
@@ -946,6 +962,7 @@ impl KeyHistory {
         Self {
             anchor,
             accepted,
+            unanchored_candidate: None,
             #[cfg(feature = "credentials")]
             credentials: CredentialFold::default(),
         }
@@ -956,8 +973,31 @@ impl KeyHistory {
         Self {
             anchor,
             accepted: Vec::new(),
+            unanchored_candidate: None,
             #[cfg(feature = "credentials")]
             credentials: CredentialFold::default(),
+        }
+    }
+
+    /// Mark this history as holding an unanchored candidate rotation root
+    /// proposed by a certified device other than the DID key.
+    pub fn with_unanchored_candidate(mut self, candidate: [u8; 32]) -> Self {
+        self.unanchored_candidate = Some(candidate);
+        self
+    }
+
+    /// The candidate rotation root proposed by a certified device under
+    /// `RootPin::Unpinned` without a DID-signed anchor statement, if any.
+    pub fn unanchored_candidate(&self) -> Option<[u8; 32]> {
+        self.unanchored_candidate
+    }
+
+    /// Refuse root acts by name while a certified device's candidate rotation
+    /// root stands without a DID-signed anchor statement.
+    pub fn require_anchored(&self) -> Result<(), UnanchoredCandidateRoot> {
+        match self.unanchored_candidate {
+            Some(candidate) => Err(UnanchoredCandidateRoot { candidate }),
+            None => Ok(()),
         }
     }
 

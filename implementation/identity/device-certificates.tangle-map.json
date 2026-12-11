@@ -1,6 +1,6 @@
 {
   "source": "implementation/identity/device-certificates.md",
-  "source_hash": "63d4a6acb83d9388",
+  "source_hash": "af17732662242050",
   "pipelines": [
     {
       "kind": "identity-tangle",
@@ -9,7 +9,7 @@
       "outputs": [
         {
           "path": "crates/x0k-identity-types/src/device_cert.rs",
-          "hash": "228f53c1697fc2b1"
+          "hash": "5991c5107cf7bb4d"
         }
       ]
     }

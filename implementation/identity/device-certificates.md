@@ -178,7 +178,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "credentials")]
 use std::collections::BTreeSet;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use crate::Timestamp;
 
 use crate::device_grant::{decode_grant_fact, is_grant_fact, GrantRevocation, GrantedActs, GrantedCertificate};
@@ -559,7 +559,7 @@ impl DeviceCertificate {
         let Ok(key) = VerifyingKey::from_bytes(&self.issuer_key) else {
             return false;
         };
-        key.verify(&self.signed_bytes(), &Signature::from_bytes(&self.signature))
+        key.verify_strict(&self.signed_bytes(), &Signature::from_bytes(&self.signature))
             .is_ok()
     }
 
@@ -678,7 +678,7 @@ impl DeviceRevocation {
             return false;
         };
         let message = revocation_signing_bytes(self.device_key, self.valid_time);
-        key.verify(&message, &Signature::from_bytes(&self.signature))
+        key.verify_strict(&message, &Signature::from_bytes(&self.signature))
             .is_ok()
     }
 
@@ -1094,11 +1094,20 @@ impl DeviceRegistry {
         self.certified.get(device_key)
     }
 
-    /// The credential-signed certificate that counts for `device_key`, if
-    /// one does.
+    /// A standing witness of the credential-signed certificate that counts
+    /// for `device_key`, if one does. Its logical identity is `act_id()` /
+    /// `certificate_digest` (the unsigned body), never its signature bytes.
     #[cfg(feature = "credentials")]
     pub fn credential_certificate(&self, device_key: &[u8; 32]) -> Option<&CredentialDeviceAct> {
         self.by_credential.certified.get(device_key)
+    }
+
+    /// Legacy raw-bytes digests observed across all standing copies of
+    /// `act_id`, used by `DeviceClasses::standing` so ceilings issued before
+    /// signature-invariant digests continue to bind.
+    #[cfg(feature = "credentials")]
+    pub(crate) fn credential_legacy_digests(&self, act_id: &crate::credential_fact::ActId) -> Option<&BTreeSet<[u8; 32]>> {
+        self.by_credential.legacy_digests.get(act_id)
     }
 
     #[cfg(feature = "credentials")]

@@ -112,7 +112,7 @@ async fn a_one_key_identity_loads_unchanged() -> anyhow::Result<()> {
         iroh_base::SecretKey::generate(),
         root.path().to_path_buf(),
     );
-    storage.save_identity(&legacy, &phrase).await?;
+    storage.save_identity(&legacy).await?;
 
     // Now make the store literally legacy: strip the fields no legacy build
     // ever wrote. This is the fixture — absence, not
@@ -357,6 +357,28 @@ async fn a_legacy_identity_derives_corpus_roots_from_the_key_it_has() -> anyhow:
 
 /// A new identity pins its phrase's rotation root, and a daemon that reopens
 /// it without the phrase (trusted-device unlock) reads the same pin back.
+fn certified_device_for_trusted_tests(identity: &Identity, storage_path: std::path::PathBuf) -> Identity {
+    use x0k_identity_types::device_cert::{device_id_of, DeviceCertificate, DeviceClassCode};
+    use x0k_identity_types::Timestamp;
+    let device_key = x0k_crypto::SigningKey::from_bytes(&[0x5a; 32]);
+    let device_pub = device_key.verifying_key().to_bytes();
+    let cert = DeviceCertificate::issue(
+        identity.require_operating_root().expect("root"),
+        device_pub,
+        device_id_of(&device_pub),
+        DeviceClassCode::Workstation,
+        Timestamp::from(1_000),
+    );
+    Identity::from_device_credential(
+        identity.did().clone(),
+        device_key,
+        cert,
+        identity.lineage(),
+        identity.iroh_secret_key().clone(),
+        storage_path,
+    )
+}
+
 #[tokio::test]
 async fn a_new_identity_pins_its_rotation_root_through_a_reload() -> anyhow::Result<()> {
     use x0k_identity_types::succession::RootPin;
@@ -367,9 +389,11 @@ async fn a_new_identity_pins_its_rotation_root_through_a_reload() -> anyhow::Res
     assert_eq!(identity.root_pin(), RootPin::Pinned(pin), "created where the seed is present, it pins the seed's rotation root");
 
     let storage = IdentityStorage::new(root.path()).await?;
-    storage.save_identity_trusted(&identity, "never".to_string()).await?;
+    let trusted_id = certified_device_for_trusted_tests(&identity, root.path().to_path_buf());
+    storage.save_identity_trusted(&trusted_id, "never".to_string()).await?;
     let reopened = storage.load_identity_trusted().await?.expect("the trusted copy opens");
     assert_eq!(reopened.root_pin(), RootPin::Pinned(pin), "a reload without the phrase keeps the pin");
+    assert!(!reopened.holds_operating_root(), "trusted reload holds certified device key, never operating root");
 
     let recovered_root = TempDir::new()?;
     let recovered = Identity::recover_from_seed(IdentityConfig { storage_path: recovered_root.path().to_path_buf() }, &phrase, None).await?;
@@ -378,8 +402,8 @@ async fn a_new_identity_pins_its_rotation_root_through_a_reload() -> anyhow::Res
 }
 
 /// An identity stored before the pin existed reads back unpinned when no
-/// phrase is at hand; unlocked by its phrase, it pins the phrase's root and
-/// keeps it, so the node's pin never goes back to none.
+/// phrase is at hand; a legacy store holding `seed_phrase.secure` pins the
+/// phrase's root on unlock and keeps it so a reload without the phrase stays pinned.
 #[tokio::test]
 async fn an_identity_stored_without_a_pin_reads_back_unpinned() -> anyhow::Result<()> {
     use x0k_identity_types::succession::RootPin;
@@ -387,7 +411,8 @@ async fn an_identity_stored_without_a_pin_reads_back_unpinned() -> anyhow::Resul
     let config = IdentityConfig { storage_path: root.path().to_path_buf() };
     let (identity, phrase) = Identity::create_new(config).await?;
     let storage = IdentityStorage::new(root.path()).await?;
-    storage.save_identity_trusted(&identity, "never".to_string()).await?;
+    let trusted_id = certified_device_for_trusted_tests(&identity, root.path().to_path_buf());
+    storage.save_identity_trusted(&trusted_id, "never".to_string()).await?;
 
     let mut json = read_identity_json(root.path());
     assert!(json.as_object_mut().unwrap().remove("rotation_root").is_some(), "a new store records the pin");
@@ -397,10 +422,80 @@ async fn an_identity_stored_without_a_pin_reads_back_unpinned() -> anyhow::Resul
     assert_eq!(reopened.lineage().rotation_root, None);
     assert_eq!(reopened.root_pin(), RootPin::Unpinned, "no pin stored, none read");
 
-    let unlocked = storage.load_identity().await?.expect("the phrase opens it");
+    // Simulate a legacy pre-row-48 store that still had `seed_phrase.secure` on disk:
+    // unlocking via the legacy phrase pins the rotation root in `identity.json`.
+    std::fs::remove_file(root.path().join("operating_root.secure"))?;
+    let legacy_sec = x0k_crypto::SecureStorageFactory::create(x0k_crypto::SecureStorageConfig::Software {
+        storage_path: root.path().to_path_buf(),
+        password: "default-test-password".to_string(),
+    });
+    legacy_sec.store_secure("seed_phrase", phrase.as_phrase().as_bytes()).await?;
+
+    let unlocked = storage.load_identity().await?.expect("the legacy phrase opens it");
     let pin = rotation_root(&phrase.to_seed("")).verifying_key().to_bytes();
-    assert_eq!(unlocked.root_pin(), RootPin::Pinned(pin), "with the phrase present, its rotation root is pinned");
+    assert_eq!(unlocked.root_pin(), RootPin::Pinned(pin), "with the legacy phrase present, its rotation root is pinned");
     let after = storage.load_identity_trusted().await?.expect("the trusted copy opens");
     assert_eq!(after.root_pin(), RootPin::Pinned(pin), "and kept, so a reload without the phrase stays pinned");
+    Ok(())
+}
+
+/// Row 48 (R1): `save_identity` and `save_identity_fido2` persist NO seed phrase
+/// and NO raw seed anywhere on disk.
+#[tokio::test]
+async fn row48_save_identity_persists_no_seed_phrase_or_seed() -> anyhow::Result<()> {
+    let root = TempDir::new()?;
+    let config = IdentityConfig { storage_path: root.path().to_path_buf() };
+    let (identity, phrase) = Identity::create_new(config).await?;
+
+    assert!(
+        !root.path().join("seed_phrase.secure").exists(),
+        "row 48 (R1): create_new must not write seed_phrase.secure"
+    );
+
+    let storage = IdentityStorage::new(root.path()).await?;
+    let reopened = storage.load_identity().await?.expect("identity must reopen without seed_phrase.secure");
+    assert_eq!(reopened.did(), identity.did());
+    assert_eq!(reopened.root_pin(), identity.root_pin());
+    assert!(reopened.holds_operating_root());
+
+    let recovered_root = TempDir::new()?;
+    let recovered = Identity::recover_from_seed(
+        IdentityConfig { storage_path: recovered_root.path().to_path_buf() },
+        &phrase,
+        None,
+    )
+    .await?;
+    assert!(
+        !recovered_root.path().join("seed_phrase.secure").exists(),
+        "row 48 (R1): recover_from_seed must not write seed_phrase.secure"
+    );
+    assert_eq!(recovered.did(), identity.did());
+    assert_eq!(recovered.root_pin(), identity.root_pin());
+    Ok(())
+}
+
+/// Row 48 (T): `save_identity_trusted` refuses an identity that holds the
+/// operating root so the operating root is never written to plaintext
+/// `trusted/signing_key`.
+#[tokio::test]
+async fn row48_save_identity_trusted_refuses_operating_root() -> anyhow::Result<()> {
+    let root = TempDir::new()?;
+    let config = IdentityConfig { storage_path: root.path().to_path_buf() };
+    let (identity, _phrase) = Identity::create_new(config).await?;
+    assert!(identity.holds_operating_root());
+
+    let storage = IdentityStorage::new(root.path()).await?;
+    let err = storage
+        .save_identity_trusted(&identity, None)
+        .await
+        .expect_err("row 48 (T): save_identity_trusted must refuse a root-holding identity");
+    assert!(
+        err.to_string().contains("operating root"),
+        "row 48 (T): refusal must name operating root, got: {err}"
+    );
+    assert!(
+        !root.path().join("trusted").join("signing_key.trusted").exists(),
+        "row 48 (T): trusted/signing_key.trusted must not be created for operating root (err was {err})"
+    );
     Ok(())
 }

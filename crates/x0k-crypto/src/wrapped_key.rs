@@ -483,6 +483,16 @@ pub struct UnwrappedSigningKey {
     public_key: Vec<u8>,
 }
 
+impl std::fmt::Debug for UnwrappedSigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnwrappedSigningKey")
+            .field("suite", &self.suite)
+            .field("secret_seed", &"<redacted>")
+            .field("public_key_len", &self.public_key.len())
+            .finish()
+    }
+}
+
 impl UnwrappedSigningKey {
     /// The suite of this unwrapped key.
     pub fn suite(&self) -> x0k_identity_types::crypto_upgrade::SignatureSuite {
@@ -499,46 +509,50 @@ impl UnwrappedSigningKey {
         use x0k_identity_types::crypto_upgrade::SignatureSuite;
         match self.suite {
             SignatureSuite::Ed25519 => {
-                let seed: [u8; 32] = self
-                    .secret_seed
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?;
+                let seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.secret_seed.as_slice())
+                        .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?,
+                );
                 let sk = SigningKey::from_bytes(&seed);
                 Ok(sk.sign(message).to_bytes().to_vec())
             }
             SignatureSuite::MlDsa65 => {
-                use fips204::traits::{KeyGen as _, Signer as _};
-                let seed: [u8; 32] = self
-                    .secret_seed
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?;
-                let (_pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
-                let mut rnd = [0u8; 32];
-                OsRng.fill_bytes(&mut rnd);
-                let sig = sk
-                    .try_sign_with_seed(&rnd, message, &[])
+                use libcrux_ml_dsa::ml_dsa_65;
+                let seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.secret_seed.as_slice())
+                        .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?,
+                );
+                let mut sk = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+                let mut pk = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+                ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut **sk, &mut *pk);
+                let mut rnd = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut *rnd);
+                let mut sig = [0u8; ml_dsa_65::MLDSA65Signature::len()];
+                ml_dsa_65::portable::sign_mut(&**sk, message, &[], *rnd, &mut sig)
                     .map_err(|_| KeyWrapError::Seal)?;
                 Ok(sig.to_vec())
             }
             SignatureSuite::HybridEd25519MlDsa65 => {
-                use fips204::traits::{KeyGen as _, Signer as _};
+                use libcrux_ml_dsa::ml_dsa_65;
                 if self.secret_seed.len() != 64 {
                     return Err(KeyWrapError::Malformed { len: self.secret_seed.len() });
                 }
-                let ed_seed: [u8; 32] = self.secret_seed[..32]
-                    .try_into()
-                    .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?;
-                let pq_seed: [u8; 32] = self.secret_seed[32..64]
-                    .try_into()
-                    .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?;
+                let ed_seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(&self.secret_seed[..32])
+                        .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?,
+                );
+                let pq_seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(&self.secret_seed[32..64])
+                        .map_err(|_| KeyWrapError::Malformed { len: self.secret_seed.len() })?,
+                );
                 let ed_sk = SigningKey::from_bytes(&ed_seed);
-                let (_pq_pk, pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&pq_seed);
-                let mut rnd = [0u8; 32];
-                OsRng.fill_bytes(&mut rnd);
-                let pq_sig = pq_sk
-                    .try_sign_with_seed(&rnd, message, &[])
+                let mut pq_sk = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+                let mut pq_pk = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+                ml_dsa_65::portable::generate_key_pair_mut(*pq_seed, &mut **pq_sk, &mut *pq_pk);
+                let mut rnd = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut *rnd);
+                let mut pq_sig = [0u8; ml_dsa_65::MLDSA65Signature::len()];
+                ml_dsa_65::portable::sign_mut(&**pq_sk, message, &[], *rnd, &mut pq_sig)
                     .map_err(|_| KeyWrapError::Seal)?;
                 let mut out = Vec::with_capacity(64 + pq_sig.len());
                 out.extend_from_slice(&ed_sk.sign(message).to_bytes());
@@ -557,35 +571,43 @@ fn derive_public_for_suite(
     use x0k_identity_types::crypto_upgrade::SignatureSuite;
     match suite {
         SignatureSuite::Ed25519 => {
-            let seed: [u8; 32] = secret_seed
-                .try_into()
-                .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?;
+            let seed = Zeroizing::new(
+                <[u8; 32]>::try_from(secret_seed)
+                    .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?,
+            );
             Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes().to_vec())
         }
         SignatureSuite::MlDsa65 => {
-            use fips204::traits::{KeyGen as _, SerDes as _};
-            let seed: [u8; 32] = secret_seed
-                .try_into()
-                .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?;
-            let (pk, _sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
-            Ok(pk.into_bytes().to_vec())
+            use libcrux_ml_dsa::ml_dsa_65;
+            let seed = Zeroizing::new(
+                <[u8; 32]>::try_from(secret_seed)
+                    .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?,
+            );
+            let mut sk = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+            let mut pk = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+            ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut **sk, &mut *pk);
+            Ok(pk.as_slice().to_vec())
         }
         SignatureSuite::HybridEd25519MlDsa65 => {
-            use fips204::traits::{KeyGen as _, SerDes as _};
+            use libcrux_ml_dsa::ml_dsa_65;
             if secret_seed.len() != 64 {
                 return Err(KeyWrapError::Malformed { len: secret_seed.len() });
             }
-            let ed_seed: [u8; 32] = secret_seed[..32]
-                .try_into()
-                .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?;
-            let pq_seed: [u8; 32] = secret_seed[32..64]
-                .try_into()
-                .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?;
+            let ed_seed = Zeroizing::new(
+                <[u8; 32]>::try_from(&secret_seed[..32])
+                    .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?,
+            );
+            let pq_seed = Zeroizing::new(
+                <[u8; 32]>::try_from(&secret_seed[32..64])
+                    .map_err(|_| KeyWrapError::Malformed { len: secret_seed.len() })?,
+            );
             let ed_pk = SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes();
-            let (pq_pk, _pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&pq_seed);
-            let mut out = Vec::with_capacity(32 + fips204::ml_dsa_65::PK_LEN);
+            let mut pq_sk = Box::new(Zeroizing::new([0u8; ml_dsa_65::MLDSA65SigningKey::len()]));
+            let mut pq_pk = Box::new([0u8; ml_dsa_65::MLDSA65VerificationKey::len()]);
+            ml_dsa_65::portable::generate_key_pair_mut(*pq_seed, &mut **pq_sk, &mut *pq_pk);
+            let mut out = Vec::with_capacity(32 + ml_dsa_65::MLDSA65VerificationKey::len());
             out.extend_from_slice(&ed_pk);
-            out.extend_from_slice(&pq_pk.into_bytes());
+            out.extend_from_slice(pq_pk.as_slice());
             Ok(out)
         }
         other => Err(KeyWrapError::UnsupportedSuite(other)),

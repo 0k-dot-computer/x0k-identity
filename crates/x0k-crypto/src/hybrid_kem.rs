@@ -15,7 +15,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
-use fips203::traits::{Decaps as _, Encaps as _, KeyGen as _, SerDes as _};
+use libcrux_ml_kem::mlkem768;
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::TryRngCore;
@@ -39,7 +39,7 @@ const X25519_COMBINER_DOMAIN: &[u8] = b"x0k.kem.x25519.v1\0";
 /// AES-256-GCM nonce length.
 const NONCE_LEN: usize = 12;
 /// ML-KEM-768 ciphertext byte length.
-const ML_KEM_768_CT_LEN: usize = fips203::ml_kem_768::CT_LEN;
+const ML_KEM_768_CT_LEN: usize = 1088;
 /// Hybrid KEM ciphertext byte length (32-byte X25519 ephemeral pk || 1,088-byte ML-KEM-768 ct).
 const HYBRID_CT_LEN: usize = X25519_PK_LEN + ML_KEM_768_CT_LEN;
 /// Maximum payload ciphertext length accepted when decoding a sealed envelope.
@@ -84,6 +84,17 @@ pub struct HybridReceiveKeypair {
     ml_kem_public: [u8; ML_KEM_768_EK_LEN],
 }
 
+impl std::fmt::Debug for HybridReceiveKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridReceiveKeypair")
+            .field("x25519_secret", &"<redacted>")
+            .field("ml_kem_d", &"<redacted>")
+            .field("ml_kem_z", &"<redacted>")
+            .field("x25519_public", &hex::encode(self.x25519_public))
+            .finish_non_exhaustive()
+    }
+}
+
 impl HybridReceiveKeypair {
     /// Generate a fresh random hybrid receive keypair from OS entropy.
     pub fn generate() -> Result<Self, HybridKemError> {
@@ -119,8 +130,11 @@ impl HybridReceiveKeypair {
     ) -> Self {
         let x_sk = X25519StaticSecret::from(*x25519_secret);
         let x_pk = X25519PublicKey::from(&x_sk).to_bytes();
-        let (ek, _dk) = fips203::ml_kem_768::KG::keygen_from_seed(*ml_kem_d, *ml_kem_z);
-        let ml_kem_public = ek.into_bytes();
+        let mut dz = Zeroizing::new([0u8; 64]);
+        dz[..32].copy_from_slice(&*ml_kem_d);
+        dz[32..].copy_from_slice(&*ml_kem_z);
+        let kp = mlkem768::generate_key_pair(*dz);
+        let ml_kem_public: [u8; ML_KEM_768_EK_LEN] = *kp.pk();
         Self {
             x25519_secret,
             ml_kem_d,
@@ -150,13 +164,13 @@ impl HybridReceiveKeypair {
         let ct_arr: [u8; ML_KEM_768_CT_LEN] = ct_bytes
             .try_into()
             .map_err(|_| HybridKemError::DecapsulationFailed)?;
-        let ct = fips203::ml_kem_768::CipherText::try_from_bytes(ct_arr)
-            .map_err(|_| HybridKemError::DecapsulationFailed)?;
-        let (_ek, dk) = fips203::ml_kem_768::KG::keygen_from_seed(*self.ml_kem_d, *self.ml_kem_z);
-        let ss = dk
-            .try_decaps(&ct)
-            .map_err(|_| HybridKemError::DecapsulationFailed)?;
-        Ok(Zeroizing::new(ss.into_bytes()))
+        let ct = mlkem768::MlKem768Ciphertext::from(ct_arr);
+        let mut dz = Zeroizing::new([0u8; 64]);
+        dz[..32].copy_from_slice(&*self.ml_kem_d);
+        dz[32..].copy_from_slice(&*self.ml_kem_z);
+        let kp = mlkem768::generate_key_pair(*dz);
+        let ss = mlkem768::decapsulate(kp.private_key(), &ct);
+        Ok(Zeroizing::new(ss))
     }
 }
 
@@ -262,13 +276,15 @@ impl SealedKeyEnvelope {
                 let ek_arr: [u8; ML_KEM_768_EK_LEN] = recipient.bytes[32..]
                     .try_into()
                     .map_err(|_| HybridKemError::MalformedKey)?;
-                let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
-                    .map_err(|_| HybridKemError::MalformedKey)?;
-                let (ss_pq, ct_pq) = ek
-                    .try_encaps()
-                    .map_err(|_| HybridKemError::EncapsulationFailed)?;
-                let ct_pq_bytes = ct_pq.into_bytes();
-                let ss_pq_bytes = Zeroizing::new(ss_pq.into_bytes());
+                let ek = mlkem768::MlKem768PublicKey::from(ek_arr);
+                if !mlkem768::validate_public_key(&ek) {
+                    return Err(HybridKemError::MalformedKey);
+                }
+                let mut encap_rnd = Zeroizing::new([0u8; 32]);
+                fill_os_random(&mut *encap_rnd)?;
+                let (ct_pq, ss_pq) = mlkem768::encapsulate(&ek, *encap_rnd);
+                let ct_pq_bytes: &[u8] = ct_pq.as_ref();
+                let ss_pq_bytes = Zeroizing::new(ss_pq);
                 let ss_x_bytes = Zeroizing::new(ss_x.to_bytes());
                 let kek = derive_hybrid_kek(
                     &ss_pq_bytes,

@@ -32,7 +32,7 @@ const CLOSED_CENSUS: [(&str, &str); 5] = [
 
 /// The domain constants left open, by crate and name, each with why no
 /// approval that spells it is taken as anything but an approval.
-const OPEN_CENSUS: [(&str, &str, &str); 28] = [
+const OPEN_CENSUS: [(&str, &str, &str); 29] = [
     ("x0k-user-credential", "CREDENTIAL_DOMAIN", "a credential's canonical encoding: stored and compared, never signed"),
     ("x0k-user-credential", "CREDENTIAL_DOMAIN_V2", "a v2 length-prefixed credential's canonical encoding: stored and compared, never signed"),
     ("x0k-user-credential", "KEY_DOMAIN", "hashed into a key's fingerprint, never signed"),
@@ -41,6 +41,7 @@ const OPEN_CENSUS: [(&str, &str, &str); 28] = [
     ("x0k-ucan", "ACT_KEY_SET_DOMAIN", "hashed into the act-key challenge's payload hash, never signed"),
     ("x0k-ucan", "ACT_KEY_SET_REQUEST_DOMAIN", "frames the set the acting node files: read and hashed, never signed"),
     ("x0k-ucan", "ACT_KEY_ROOT_DOMAIN", "frames what travels beside an act-key grant: read, never signed"),
+    ("x0k-ucan", "ACT_KEY_ROOT_UNSIGNED_DOMAIN", "hashed into SetCompleteness signature-invariant root key, never signed"),
     ("x0k-ucan", "ACT_KEY_GRANT_DOMAIN", "frames an act-key grant record: read, never signed"),
     ("x0k-ucan", "DOC_SUBJECT_DOMAIN", "hashed into the seed of a document's subject key, an Ed25519 key anyone can derive, never a user credential"),
     ("x0k-ucan", "SUITE_DELEGATION_DOMAIN", "a suite-agile capability delegation's signed payload: verified by x0k-ucan, never a user credential approval"),

@@ -1,6 +1,6 @@
 [package]
 name = "x0k-fido2"
-version = "0.2.1"
+version = "0.3.0"
 edition = { workspace = true }
 description = "FIDO2 hardware security key integration for x0k-daemon identity unlock"
 license = "MIT"
@@ -20,7 +20,7 @@ sha2 = "0.10"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = "2"
 # The approval credential's assertion check, shared with root acts.
-x0k-user-credential = { path = "../x0k-user-credential", version = "0.2.1" }
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.3.0" }
 zeroize = { version = "1.8", features = ["derive"] }
 rand = {workspace = true}
 base64 = "0.22"

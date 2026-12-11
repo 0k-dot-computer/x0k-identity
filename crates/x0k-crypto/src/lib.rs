@@ -129,3 +129,6 @@ pub use wrapped_key::{
     WrappedSecret, WrappedSigningKey, WRAPPED_KEY_V1_LEN, WRAPPED_SECRET_V1_LEN,
 };
 pub use x0k_identity_types::{CryptoSignature, Did, SignatureAlgorithm};
+
+#[cfg(test)]
+mod libcrux_compat_vectors_tests;

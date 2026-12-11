@@ -415,6 +415,60 @@ fn registering_and_revoking_a_credential_have_their_own_stable_encodings_and_alo
 }
 
 #[test]
+fn ecdsa_canonical_twins_returns_exact_curve_low_and_high_s_pairs() {
+    use p256::ecdsa::signature::Signer as _;
+    let msg = b"x0k-twin-check";
+    let p256_sk = p256::ecdsa::SigningKey::from_slice(&[0x25u8; 32]).unwrap();
+    let p256_sig: p256::ecdsa::Signature = p256_sk.sign(msg);
+    let p256_low = p256_sig.normalize_s().unwrap_or(p256_sig);
+    let (r256, s256) = p256_low.split_scalars();
+    let p256_high = p256::ecdsa::Signature::from_scalars(*r256, -*s256).unwrap();
+
+    let a256_low = CredentialAssertion::P256 { signature: p256_low.to_der().as_bytes().to_vec() };
+    let a256_high = CredentialAssertion::P256 { signature: p256_high.to_der().as_bytes().to_vec() };
+    let twins_256 = a256_low.ecdsa_canonical_twins();
+    assert_eq!(twins_256.len(), 2, "P-256 must produce exactly 2 twins (never a bogus P-384 twin)");
+    assert_eq!(twins_256, vec![a256_low.clone(), a256_high.clone()]);
+    assert_eq!(a256_high.ecdsa_canonical_twins(), twins_256);
+
+    // WebAuthn & Ctap2 with P-256 must also yield exactly 2 twins.
+    let ctap_256 = CredentialAssertion::Ctap2 {
+        authenticator_data: vec![0xaa; 37],
+        signature: p256_low.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(ctap_256.ecdsa_canonical_twins().len(), 2);
+    let webauthn_256 = CredentialAssertion::Webauthn {
+        authenticator_data: vec![0xaa; 37],
+        client_data_json: b"{}".to_vec(),
+        signature: p256_high.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(webauthn_256.ecdsa_canonical_twins().len(), 2);
+
+    // P-384 produces exactly 2 P-384 twins.
+    let p384_sk = p384::ecdsa::SigningKey::from_slice(&[0x38u8; 48]).unwrap();
+    let p384_sig: p384::ecdsa::Signature = p384_sk.sign(msg);
+    let p384_low = p384_sig.normalize_s().unwrap_or(p384_sig);
+    let (r384, s384) = p384_low.split_scalars();
+    let p384_high = p384::ecdsa::Signature::from_scalars(*r384, -*s384).unwrap();
+    let a384_low = CredentialAssertion::P384 { signature: p384_low.to_der().as_bytes().to_vec() };
+    let a384_high = CredentialAssertion::P384 { signature: p384_high.to_der().as_bytes().to_vec() };
+    let twins_384 = a384_low.ecdsa_canonical_twins();
+    assert_eq!(twins_384.len(), 2);
+    assert_eq!(twins_384, vec![a384_low.clone(), a384_high.clone()]);
+    assert_eq!(a384_high.ecdsa_canonical_twins(), twins_384);
+    let webauthn_384 = CredentialAssertion::Webauthn {
+        authenticator_data: vec![0xbb; 37],
+        client_data_json: b"{}".to_vec(),
+        signature: p384_high.to_der().as_bytes().to_vec(),
+    };
+    assert_eq!(webauthn_384.ecdsa_canonical_twins().len(), 2);
+
+    // Non-ECDSA and malformed DER yield empty.
+    assert!(CredentialAssertion::Ed25519 { signature: [7u8; 64] }.ecdsa_canonical_twins().is_empty());
+    assert!(CredentialAssertion::P256 { signature: vec![0x30, 0x00] }.ecdsa_canonical_twins().is_empty());
+}
+
+#[test]
 fn an_assertion_reads_back_only_from_its_own_canonical_bytes() {
     let challenge = device_certificate(b"alice-phone-certificate", ALICE);
     let (p256, ed25519) = (TestKey::p256(1), TestKey::ed25519(2));
@@ -920,7 +974,7 @@ fn an_admission_assertion_answers_no_other_challenge_and_back() {
 #[test]
 fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     use ed25519_dalek::Signer as _;
-    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+    use libcrux_ml_dsa::ml_dsa_65;
 
     let challenge = device_certificate(b"pq-credential-act", ALICE);
     let encoded = challenge.encode();
@@ -942,8 +996,8 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     assert_eq!(verify_root_act(&es384_cred, &challenge, &p384_assertion).unwrap(), AssertionFlags::NOT_CARRIED);
 
     // ML-DSA-65 PasswordWrapped
-    let (pq_pk, pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x45; 32]);
-    let pq_pk_bytes = pq_pk.into_bytes();
+    let pq_kp = ml_dsa_65::generate_key_pair([0x45; 32]);
+    let pq_pk_bytes = *pq_kp.verification_key.as_ref();
     let pq_cred = UserCredential::new(
         CredentialKind::PasswordWrapped,
         CredentialAlgorithm::MlDsa65,
@@ -952,7 +1006,15 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
     .unwrap();
     assert!(pq_cred.encode().starts_with(CREDENTIAL_DOMAIN_V2));
     assert_eq!(UserCredential::decode(&pq_cred.encode()).unwrap(), pq_cred);
-    let pq_sig = pq_sk.try_sign_with_seed(&[0x11; 32], &encoded, &[]).unwrap().to_vec();
+    let pq_sig = ml_dsa_65::sign(&pq_kp.signing_key, &encoded, &[], [0x11; 32])
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    // Pre-swap FIPS 204 golden digests: UserCredential v2 public key and
+    // CredentialAssertion signature bytes are invariant across ML-DSA-65 backends.
+    assert_eq!(hex(Sha256::digest(&encoded).as_slice()), "58f0ab5075d3372cabc7998b43cb3d70526bf58f6d37325b185c827bd5c12d97");
+    assert_eq!(hex(Sha256::digest(&pq_pk_bytes).as_slice()), "1086381f06bd0ab3f96f765d497344e68244c7b541688d24da11bb4f7172fa3e");
+    assert_eq!(hex(Sha256::digest(&pq_sig).as_slice()), "a3747db9d3e8ed721dd3b77cd93048ac968bbe707120b29987e63de2320f62bf");
     let pq_assertion = CredentialAssertion::MlDsa65 { signature: pq_sig.clone() };
     assert_eq!(CredentialAssertion::decode(&pq_assertion.encode()).unwrap(), pq_assertion);
     assert_eq!(verify_root_act(&pq_cred, &challenge, &pq_assertion).unwrap(), AssertionFlags::NOT_CARRIED);
@@ -964,9 +1026,31 @@ fn pq_and_es384_credentials_encode_v2_and_verify_assertions() {
         Err(Refusal::Signature)
     );
 
+    // Malformed ML-DSA-65 hint encodings (count > omega=55, non-monotonic indices) and wrong lengths must fail closed.
+    let mut overflow_hint = pq_sig.clone();
+    let sig_len = ml_dsa_65::MLDSA65Signature::len();
+    overflow_hint[sig_len - 1] = 200;
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: overflow_hint }),
+        Err(Refusal::Signature)
+    );
+    let mut non_mono_hint = pq_sig.clone();
+    let h_start = sig_len - (55 + 6);
+    non_mono_hint[h_start] = 5;
+    non_mono_hint[h_start + 1] = 3;
+    non_mono_hint[sig_len - 6] = 2;
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: non_mono_hint }),
+        Err(Refusal::Signature)
+    );
+    assert_eq!(
+        verify_root_act(&pq_cred, &challenge, &CredentialAssertion::MlDsa65 { signature: pq_sig[..sig_len - 1].to_vec() }),
+        Err(Refusal::SignatureEncoding)
+    );
+
     // Hybrid Ed25519 + ML-DSA-65 PasswordWrapped
     let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
-    let mut hybrid_pk = Vec::with_capacity(32 + fips204::ml_dsa_65::PK_LEN);
+    let mut hybrid_pk = Vec::with_capacity(32 + ml_dsa_65::MLDSA65VerificationKey::len());
     hybrid_pk.extend_from_slice(ed_sk.verifying_key().as_bytes());
     hybrid_pk.extend_from_slice(&pq_pk_bytes);
     let hybrid_cred = UserCredential::new(

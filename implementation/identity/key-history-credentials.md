@@ -1845,6 +1845,9 @@ impl x0k_user_credential::RootKeys for KeyHistory {
         credential: &x0k_user_credential::CredentialRef,
     ) -> Result<UserCredential, x0k_user_credential::NotARootKey> {
         use x0k_user_credential::NotARootKey;
+        if self.unanchored_candidate().is_some() {
+            return Err(NotARootKey::Stale);
+        }
         let fold = &self.credentials;
         if fold.over_bound {
             return Err(NotARootKey::Stale);
@@ -3068,15 +3071,15 @@ mod tests {
 
     #[test]
     fn retiring_es256_via_upgrade_history_refuses_es256_while_keeping_ml_dsa_65() {
-        use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+        use libcrux_ml_dsa::ml_dsa_65;
         use x0k_user_credential::{NotARootKey, RootKeys};
 
         let yubikey = Authenticator::webauthn(11);
-        let (pq_pk, pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x77; 32]);
+        let pq_kp = ml_dsa_65::generate_key_pair([0x77; 32]);
         let pq_cred = UserCredential::new(
             CredentialKind::PasswordWrapped,
             CredentialAlgorithm::MlDsa65,
-            &pq_pk.into_bytes(),
+            pq_kp.verification_key.as_slice(),
         )
         .unwrap();
 
@@ -3111,7 +3114,7 @@ mod tests {
             &[reg_pq.id()],
             &[],
         );
-        let pq_sig = pq_sk.try_sign_with_seed(&[0x22; 32], &pq_body.challenge().encode(), &[]).unwrap().to_vec();
+        let pq_sig = ml_dsa_65::sign(&pq_kp.signing_key, &pq_body.challenge().encode(), &[], [0x22; 32]).unwrap().as_slice().to_vec();
         let pq_fact = CredentialFact {
             body: pq_body,
             approval: Approval::Credential(CredentialAssertion::MlDsa65 { signature: pq_sig }),

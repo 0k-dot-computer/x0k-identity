@@ -1,6 +1,6 @@
 [package]
 name = "x0k-identity"
-version = "0.2.1"
+version = "0.3.0"
 edition = { workspace = true }
 license = "MIT"
 description = "Standalone person/device identity, BIP39 key hierarchy, post-quantum crypto upgrades, device certificates, and CLI"
@@ -18,13 +18,13 @@ required-features = ["cli"]
 
 [dependencies]
 # Standalone identity, key-history, crypto-upgrade, and device-cert primitives.
-x0k-identity-types = { path = "../x0k-identity-types", default-features = false, features = ["credentials"] , version = "0.2.1" }
+x0k-identity-types = { path = "../x0k-identity-types", default-features = false, features = ["credentials"] , version = "0.3.0" }
 # Cryptographic primitives (DerivedKeys, SeedPhrase, PQ upgrade keys, hybrid KEM, secure storage).
-x0k-crypto = { path = "../x0k-crypto", default-features = false , version = "0.2.1" }
+x0k-crypto = { path = "../x0k-crypto", default-features = false , version = "0.3.0" }
 # User credentials (WebAuthn/passkey/FIDO2/ML-DSA-65) and root-act verification.
-x0k-user-credential = { path = "../x0k-user-credential", version = "0.2.1" }
+x0k-user-credential = { path = "../x0k-user-credential", version = "0.3.0" }
 # Hardware FIDO2 security-key support (optional; desktop CTAP2 USB HID).
-x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.2.1" }
+x0k-fido2 = { path = "../x0k-fido2", default-features = false, optional = true , version = "0.3.0" }
 
 # Standalone CLI parser (optional; enabled by the `cli` feature).
 clap = { workspace = true, optional = true }

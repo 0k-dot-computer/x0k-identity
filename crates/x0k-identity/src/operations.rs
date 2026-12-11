@@ -27,17 +27,26 @@ pub async fn validate_identity_components(
     // a seed phrase and never will be, so demanding one would declare every
     // such store incomplete.
     let stored_data = load_identity_metadata(storage_path).await?;
-    let secret = if is_device_credential_store(&stored_data) {
-        "device_key"
+    let has_secret = if is_device_credential_store(&stored_data) {
+        secure_storage
+            .exists_secure("device_key")
+            .await
+            .map_err(|e| StorageError::ReadFailed(e.to_string()))?
     } else {
-        "seed_phrase"
+        // Post-row-48 stores keep only the password-wrapped operating root,
+        // never the seed phrase; legacy pre-row-48 stores on disk still open
+        // via their existing `seed_phrase.secure` until re-keyed.
+        secure_storage
+            .exists_secure("operating_root")
+            .await
+            .map_err(|e| StorageError::ReadFailed(e.to_string()))?
+            || secure_storage
+                .exists_secure("seed_phrase")
+                .await
+                .map_err(|e| StorageError::ReadFailed(e.to_string()))?
     };
-    if !secure_storage
-        .exists_secure(secret)
-        .await
-        .map_err(|e| StorageError::ReadFailed(e.to_string()))?
-    {
-        debug!(secret, "Identity metadata exists but its encrypted secret is missing");
+    if !has_secret {
+        debug!("Identity metadata exists but its encrypted secret is missing");
         return Ok(false);
     }
 
@@ -67,7 +76,62 @@ pub async fn load_identity_metadata(
     serde_json::from_str(&json).map_err(|_| StorageError::InvalidFormat)
 }
 
-/// Decrypt and load the seed phrase from secure storage
+/// Decrypt and load the password- or FIDO2-wrapped operating root (32 bytes).
+pub async fn load_operating_root_key(
+    secure_storage: &dyn SecureStorage,
+) -> Result<Vec<u8>, StorageError> {
+    let bytes = secure_storage
+        .retrieve_secure("operating_root")
+        .await
+        .map_err(|e| StorageError::ReadFailed(e.to_string()))?
+        .ok_or_else(|| {
+            debug!("Encrypted operating root not found");
+            StorageError::ReadFailed("Operating root not found".to_string())
+        })?;
+    if bytes.len() != 32 {
+        return Err(StorageError::InvalidFormat);
+    }
+    Ok(bytes)
+}
+
+/// Reconstruct a device-credential identity from trusted-device storage whose
+/// certificate was saved beside its device key (rather than in `identity.json`).
+pub fn reconstruct_identity_from_trusted_certificate(
+    stored_data: StoredIdentityData,
+    device_key_bytes: &[u8],
+    cert_bytes: &[u8],
+    iroh_secret_key: SecretKey,
+    storage_path: &Path,
+) -> Result<Identity, StorageError> {
+    let key_bytes: [u8; 32] = device_key_bytes
+        .try_into()
+        .map_err(|_| StorageError::InvalidFormat)?;
+    let device_key = x0k_crypto::SigningKey::from_bytes(&key_bytes);
+    let certificate = DeviceCertificate::decode(cert_bytes)
+        .map_err(|e| StorageError::ReadFailed(format!("Invalid trusted device certificate: {e}")))?;
+    if certificate.device_key != device_key.verifying_key().to_bytes() {
+        return Err(StorageError::ReadFailed(
+            "stored trusted device certificate names a different key".to_string(),
+        ));
+    }
+    if !certificate.verify_signature() {
+        return Err(StorageError::ReadFailed(
+            "stored trusted device certificate does not verify".to_string(),
+        ));
+    }
+    let lineage = lineage_of(&stored_data)?;
+    let did = Did::new(stored_data.did.clone()).map_err(|_| StorageError::InvalidFormat)?;
+    Ok(Identity::from_device_credential(
+        did,
+        device_key,
+        certificate,
+        lineage,
+        iroh_secret_key,
+        storage_path.to_path_buf(),
+    ))
+}
+
+/// Decrypt and load the seed phrase from secure storage (legacy stores only)
 pub async fn load_seed_phrase(
     secure_storage: &dyn SecureStorage,
 ) -> Result<SeedPhrase, StorageError> {
@@ -133,6 +197,11 @@ pub fn lineage_of(stored_data: &StoredIdentityData) -> Result<KeyLineage, Storag
                 .ok_or_else(|| StorageError::ReadFailed("the stored rotation root is not 32 bytes of hex".to_string()))?,
         ),
     };
+    if scheme == RootScheme::Legacy && rotation_root.is_some() {
+        return Err(StorageError::ReadFailed(
+            "identity records scheme legacy beside a separate rotation_root pin".to_string(),
+        ));
+    }
     Ok(KeyLineage {
         scheme,
         epoch: stored_data.key_epoch,

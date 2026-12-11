@@ -5,7 +5,7 @@ One person identity across every machine, one keypair per device, passkey and ha
 
 `x0k-identity` is extracted directly from [x0k](https://0k.computer) as a standalone MIT workspace of six Rust crates and a JSON-in/JSON-out CLI (`x0k-identity`).
 
-It is early (`0.2.1`), so Rust APIs may tighten as outside adopters exercise them. What it already holds steady are the wire encodings, `0x0c0`-tagged 24-word BIP39 `hkdf-v1` key derivation, canonical `did:key:z6Mk…` spelling, KERI-style chained pre-rotation commitments, and device certificate/revocation folds.
+It is early (`0.3.0`), so Rust APIs may tighten as outside adopters exercise them. What it already holds steady are the wire encodings, `0x0c0`-tagged 24-word BIP39 `hkdf-v1` key derivation, canonical `did:key:z6Mk…` spelling, KERI-style chained pre-rotation commitments, and device certificate/revocation folds.
 
 **Do not use `0.1.0` with a real phrase.** Its CLI took phrases and seeds as arguments and printed seeds to stdout, its `sign` signed raw bytes with identity keys, and `Debug` on three types printed a seed phrase, a secret key, a PIN or a storage password. If you ran `0.1.0` with a real phrase, treat that phrase as exposed to wherever its arguments, output and logs went: shell history, process listings, terminal scrollback and log files. [`CHANGELOG.md`](CHANGELOG.md) says what `0.2.1` changes.
 

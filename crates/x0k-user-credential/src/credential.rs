@@ -27,7 +27,7 @@ pub enum CredentialAlgorithm {
 }
 
 /// Byte length of a NIST FIPS 204 ML-DSA-65 public key.
-const ML_DSA_65_PK_LEN: usize = fips204::ml_dsa_65::PK_LEN;
+const ML_DSA_65_PK_LEN: usize = libcrux_ml_dsa::ml_dsa_65::MLDSA65VerificationKey::len();
 
 impl CredentialAlgorithm {
     /// The COSE algorithm identifier (private-use range for hybrid).
@@ -57,7 +57,7 @@ impl CredentialAlgorithm {
     /// that do not parse, curve identity points, non-canonical Ed25519 y
     /// coordinates, and Ed25519 keys of small order.
     pub fn canonical_public_key(self, public_key: &[u8]) -> Result<Vec<u8>, InvalidCredential> {
-        use fips204::traits::SerDes as _;
+        use libcrux_ml_dsa::ml_dsa_65;
         match self {
             Self::Es256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
                 .map(|key| key.to_encoded_point(false).as_bytes().to_vec())
@@ -71,9 +71,8 @@ impl CredentialAlgorithm {
             Self::MlDsa65 => {
                 let arr: [u8; ML_DSA_65_PK_LEN] =
                     public_key.try_into().map_err(|_| InvalidCredential::PublicKey(self))?;
-                let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(arr)
-                    .map_err(|_| InvalidCredential::PublicKey(self))?;
-                Ok(pk.into_bytes().to_vec())
+                let pk = ml_dsa_65::MLDSA65VerificationKey::new(arr);
+                Ok(pk.as_slice().to_vec())
             }
             Self::HybridEd25519MlDsa65 => {
                 if public_key.len() != 32 + ML_DSA_65_PK_LEN {
@@ -82,11 +81,10 @@ impl CredentialAlgorithm {
                 let ed = ed25519_key(&public_key[..32]).ok_or(InvalidCredential::PublicKey(self))?;
                 let pq_arr: [u8; ML_DSA_65_PK_LEN] =
                     public_key[32..].try_into().map_err(|_| InvalidCredential::PublicKey(self))?;
-                let pq = fips204::ml_dsa_65::PublicKey::try_from_bytes(pq_arr)
-                    .map_err(|_| InvalidCredential::PublicKey(self))?;
+                let pq = ml_dsa_65::MLDSA65VerificationKey::new(pq_arr);
                 let mut out = Vec::with_capacity(32 + ML_DSA_65_PK_LEN);
                 out.extend_from_slice(&ed.to_bytes());
-                out.extend_from_slice(&pq.into_bytes());
+                out.extend_from_slice(pq.as_slice());
                 Ok(out)
             }
         }
